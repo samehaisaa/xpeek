@@ -1,0 +1,355 @@
+use crate::formats::{InspectOptions, NamedTensorData};
+use crate::ir::{Anomaly, ArtifactPayload, InspectReport, TensorInfo};
+use crate::stats::{decode_values_from_raw_bytes, detect_numeric_anomalies, stats_from_raw_bytes};
+use globset::Glob;
+use memmap2::Mmap;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::Path;
+
+struct RawTensorMeta {
+    name: String,
+    dtype: String,
+    shape: Vec<u64>,
+    start: usize,
+    end: usize,
+}
+
+fn norm_dtype(st: &str) -> String {
+    match st {
+        "F64" => "f64",
+        "F32" => "f32",
+        "F16" => "f16",
+        "BF16" => "bf16",
+        "I64" => "i64",
+        "I32" => "i32",
+        "I16" => "i16",
+        "I8" => "i8",
+        "U64" => "u64",
+        "U32" => "u32",
+        "U16" => "u16",
+        "U8" => "u8",
+        "BOOL" => "bool",
+        "F8_E4M3" => "f8_e4m3",
+        "F8_E5M2" => "f8_e5m2",
+        other => return other.to_ascii_lowercase(),
+    }
+    .to_string()
+}
+
+struct ParsedHeader {
+    data_offset: usize,
+    metadata: BTreeMap<String, String>,
+    tensors: Vec<RawTensorMeta>,
+}
+
+fn parse_header(mmap: &[u8]) -> Result<ParsedHeader, String> {
+    if mmap.len() < 8 {
+        return Err("invalid safetensors file: smaller than 8-byte header length".to_string());
+    }
+    let header_len = u64::from_le_bytes(mmap[..8].try_into().unwrap()) as usize;
+    let data_offset = 8usize
+        .checked_add(header_len)
+        .ok_or_else(|| "invalid safetensors header length overflow".to_string())?;
+    if data_offset > mmap.len() {
+        return Err(format!(
+            "invalid safetensors header: claims {} bytes but file is {} bytes",
+            data_offset,
+            mmap.len()
+        ));
+    }
+    let header_str = std::str::from_utf8(&mmap[8..data_offset])
+        .map_err(|e| format!("invalid UTF-8 in safetensors header: {e}"))?;
+    let root: Value = serde_json::from_str(header_str)
+        .map_err(|e| format!("invalid JSON in safetensors header: {e}"))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "safetensors header root must be a JSON object".to_string())?;
+
+    let mut metadata = BTreeMap::new();
+    let mut tensors = Vec::new();
+    for (k, v) in obj {
+        if k == "__metadata__" {
+            if let Some(m) = v.as_object() {
+                for (mk, mv) in m {
+                    let s = mv
+                        .as_str()
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| mv.to_string());
+                    metadata.insert(mk.clone(), s);
+                }
+            }
+            continue;
+        }
+        let dtype = v
+            .get("dtype")
+            .and_then(|x| x.as_str())
+            .map(norm_dtype)
+            .ok_or_else(|| format!("tensor '{k}' missing dtype"))?;
+        let shape: Vec<u64> = v
+            .get("shape")
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| format!("tensor '{k}' missing shape"))?
+            .iter()
+            .filter_map(|d| d.as_u64())
+            .collect();
+        let offsets = v
+            .get("data_offsets")
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| format!("tensor '{k}' missing data_offsets"))?;
+        if offsets.len() != 2 {
+            return Err(format!("tensor '{k}' has malformed data_offsets"));
+        }
+        let start = offsets[0].as_u64().unwrap_or(0) as usize;
+        let end = offsets[1].as_u64().unwrap_or(0) as usize;
+        tensors.push(RawTensorMeta {
+            name: k.clone(),
+            dtype,
+            shape,
+            start,
+            end,
+        });
+    }
+    tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(ParsedHeader {
+        data_offset,
+        metadata,
+        tensors,
+    })
+}
+
+pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
+
+    let ParsedHeader {
+        data_offset,
+        metadata,
+        tensors: raw_tensors,
+    } = parse_header(&mmap)?;
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
+    let mut total_params = 0u64;
+    let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut matched = Vec::new();
+    let mut anomalies: Vec<Anomaly> = Vec::new();
+
+    for t in raw_tensors {
+        let numel = t
+            .shape
+            .iter()
+            .copied()
+            .fold(1u64, |acc, d| acc.saturating_mul(d));
+        total_params = total_params.saturating_add(numel);
+        *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        if let Some(m) = &matcher {
+            if !m.is_match(&t.name) {
+                continue;
+            }
+        }
+        matched.push((t, numel));
+    }
+
+    let total_matched = matched.len();
+    let show_count = if opts.limit == 0 {
+        total_matched
+    } else {
+        total_matched.min(opts.limit)
+    };
+    let truncated = total_matched.saturating_sub(show_count);
+
+    let mut tensors = Vec::with_capacity(show_count);
+    for (t, numel) in matched.into_iter().take(show_count) {
+        let nbytes = t.end.saturating_sub(t.start) as u64;
+        let stats = if opts.with_stats && data_offset + t.end <= mmap.len() {
+            let slice = &mmap[data_offset + t.start..data_offset + t.end];
+            let s = stats_from_raw_bytes(slice, &t.dtype, false, opts.max_elements);
+            if let Some(ref st) = s {
+                detect_numeric_anomalies(&t.name, st, &mut anomalies);
+            }
+            s
+        } else {
+            None
+        };
+        tensors.push(TensorInfo {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            nbytes,
+            numel,
+            compression: None,
+            stats,
+        });
+    }
+
+    let first_name = tensors
+        .first()
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "<tensor>".to_string());
+    let hints = vec![
+        format!("xpeek stats {} --filter \"{}\"", path.display(), first_name),
+        format!("xpeek slice {} \"{}\"", path.display(), first_name),
+    ];
+
+    Ok(InspectReport {
+        path: path.display().to_string(),
+        format: "safetensors".to_string(),
+        size_bytes,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::TensorTree {
+            tensor_count: total_matched,
+            total_params,
+            dtype_counts,
+            metadata,
+            tensors,
+            truncated,
+        },
+        anomalies,
+        next_hints: hints,
+    })
+}
+
+pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let size_bytes = raw.len() as u64;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid index JSON: {e}"))?;
+    let weight_map = val
+        .get("weight_map")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| "missing weight_map in safetensors index".to_string())?;
+
+    let mut metadata = BTreeMap::new();
+    if let Some(meta) = val.get("metadata").and_then(|x| x.as_object()) {
+        for (k, v) in meta {
+            metadata.insert(k.clone(), v.to_string().trim_matches('"').to_string());
+        }
+    }
+
+    let mut shard_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for shard in weight_map.values().filter_map(|v| v.as_str()) {
+        *shard_counts.entry(shard.to_string()).or_insert(0) += 1;
+    }
+    metadata.insert("shards".to_string(), shard_counts.len().to_string());
+
+    let mut keys: Vec<(&String, &str)> = weight_map
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s)))
+        .collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+
+    let show = if opts.limit == 0 {
+        keys.len()
+    } else {
+        keys.len().min(opts.limit)
+    };
+    let truncated = keys.len().saturating_sub(show);
+    let tensors: Vec<TensorInfo> = keys
+        .into_iter()
+        .take(show)
+        .map(|(name, shard)| TensorInfo {
+            name: name.clone(),
+            shape: Vec::new(),
+            dtype: shard.to_string(),
+            nbytes: 0,
+            numel: 0,
+            compression: None,
+            stats: None,
+        })
+        .collect();
+
+    Ok(InspectReport {
+        path: path.display().to_string(),
+        format: "safetensors-index".to_string(),
+        size_bytes,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::TensorTree {
+            tensor_count: weight_map.len(),
+            total_params: 0,
+            dtype_counts: shard_counts,
+            metadata,
+            tensors,
+            truncated,
+        },
+        anomalies: Vec::new(),
+        next_hints: Vec::new(),
+    })
+}
+
+pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
+    let ParsedHeader {
+        data_offset,
+        tensors: raw_tensors,
+        ..
+    } = parse_header(&mmap)?;
+    let target = match selector {
+        Some(sel) => raw_tensors
+            .iter()
+            .find(|t| t.name == sel)
+            .ok_or_else(|| format!("tensor '{sel}' not found in '{}'", path.display()))?,
+        None => raw_tensors
+            .first()
+            .ok_or_else(|| "no tensors in safetensors file".to_string())?,
+    };
+    let slice = &mmap[data_offset + target.start..data_offset + target.end];
+    let vals = decode_values_from_raw_bytes(slice, &target.dtype, false, head)
+        .ok_or_else(|| format!("unsupported dtype '{}' for slicing", target.dtype))?;
+    let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
+    Ok(format!(
+        "{} ({}, {:?}) first {} values:\n[{}]",
+        target.name,
+        target.dtype,
+        target.shape,
+        vals.len(),
+        formatted.join(", ")
+    ))
+}
+
+pub fn load_for_diff(
+    path: &Path,
+    max_elements: usize,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
+    let ParsedHeader {
+        data_offset,
+        tensors: raw_tensors,
+        ..
+    } = parse_header(&mmap)?;
+    let mut out = Vec::with_capacity(raw_tensors.len());
+    for t in raw_tensors {
+        let values = if data_offset + t.end <= mmap.len() {
+            decode_values_from_raw_bytes(
+                &mmap[data_offset + t.start..data_offset + t.end],
+                &t.dtype,
+                false,
+                max_elements,
+            )
+        } else {
+            None
+        };
+        out.push(NamedTensorData {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            values,
+        });
+    }
+    Ok(("safetensors".to_string(), out))
+}
