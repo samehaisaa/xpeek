@@ -132,9 +132,9 @@ fn render_inspect_human(r: &InspectReport) -> String {
             rows,
             rows_exact,
             cols,
+            metadata,
             columns,
             sample_rows,
-            ..
         } => {
             let row_str = if *rows_exact {
                 format!("{rows}")
@@ -151,6 +151,14 @@ fn render_inspect_human(r: &InspectReport) -> String {
                 cols,
                 r.elapsed_ms
             );
+            if !metadata.is_empty() {
+                let pairs: Vec<String> = metadata
+                    .iter()
+                    .take(8)
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                let _ = writeln!(out, "Meta:     {}", pairs.join("  "));
+            }
             let has_stats = columns.iter().any(|c| c.stats.is_some());
             if has_stats {
                 let _ = writeln!(
@@ -321,11 +329,18 @@ fn render_inspect_agent(r: &InspectReport) -> String {
             rows,
             rows_exact,
             cols,
+            metadata,
             columns,
             ..
         } => {
             let _ = writeln!(out, "rows: {rows} (exact={rows_exact})");
             let _ = writeln!(out, "cols_total: {cols}");
+            if !metadata.is_empty() {
+                let _ = writeln!(out, "meta:");
+                for (k, v) in metadata.iter().take(8) {
+                    let _ = writeln!(out, "  {k}: {v}");
+                }
+            }
             let _ = writeln!(out, "columns:");
             for c in columns {
                 if let Some(st) = &c.stats {

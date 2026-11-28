@@ -643,12 +643,11 @@ fn decode_inline_typed_values(
             }
             (4, 2) => {
                 let (packed, _) = r.read_bytes()?;
-                for chunk in packed.chunks_exact(4) {
+                for chunk in packed.as_chunks::<4>().0 {
                     if capped(&out) {
                         break;
                     }
-                    let arr: [u8; 4] = chunk.try_into().unwrap();
-                    out.push(f32::from_le_bytes(arr) as f64);
+                    out.push(f32::from_le_bytes(*chunk) as f64);
                 }
             }
             // int32_data unpacked / packed
@@ -688,12 +687,11 @@ fn decode_inline_typed_values(
             }
             (10, 2) => {
                 let (packed, _) = r.read_bytes()?;
-                for chunk in packed.chunks_exact(8) {
+                for chunk in packed.as_chunks::<8>().0 {
                     if capped(&out) {
                         break;
                     }
-                    let arr: [u8; 8] = chunk.try_into().unwrap();
-                    out.push(f64::from_le_bytes(arr));
+                    out.push(f64::from_le_bytes(*chunk));
                 }
             }
             // uint64_data unpacked / packed

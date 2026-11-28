@@ -1,3 +1,4 @@
+pub mod columnar;
 pub mod gguf;
 pub mod numpy;
 pub mod onnx;
@@ -24,6 +25,8 @@ pub enum FileFormat {
     Onnx,
     PyTorchZip,
     Pickle,
+    Parquet,
+    ArrowIpc,
     Csv,
     Tsv,
     Jsonl,
@@ -72,6 +75,12 @@ pub fn detect_format(path: &Path) -> Result<FileFormat, String> {
             if n >= 4 && &magic[..4] == b"GGUF" {
                 return Ok(FileFormat::Gguf);
             }
+            if n >= 4 && &magic[..4] == b"PAR1" {
+                return Ok(FileFormat::Parquet);
+            }
+            if n >= 6 && &magic[..6] == b"ARROW1" {
+                return Ok(FileFormat::ArrowIpc);
+            }
             if n >= 4 && (&magic[..4] == b"PK\x03\x04" || &magic[..4] == b"PK\x05\x06") {
                 if let Ok(zf) = File::open(path) {
                     if let Ok(mut archive) = ZipArchive::new(zf) {
@@ -109,11 +118,13 @@ pub fn detect_format(path: &Path) -> Result<FileFormat, String> {
         "gguf" => Ok(FileFormat::Gguf),
         "onnx" => Ok(FileFormat::Onnx),
         "pt" | "pth" | "ckpt" | "pkl" | "pickle" => Ok(FileFormat::Pickle),
+        "parquet" | "pq" => Ok(FileFormat::Parquet),
+        "arrow" | "ipc" | "feather" | "arrows" => Ok(FileFormat::ArrowIpc),
         "csv" => Ok(FileFormat::Csv),
         "tsv" => Ok(FileFormat::Tsv),
         "jsonl" | "ndjson" => Ok(FileFormat::Jsonl),
         _ => Err(format!(
-            "unsupported format for '{}' (supported: .safetensors, .onnx, .npy, .npz, .gguf, .pt, .pth, .ckpt, .pkl, .csv, .tsv, .jsonl)",
+            "unsupported format for '{}' (supported: .parquet, .arrow, .ipc, .feather, .safetensors, .onnx, .npy, .npz, .gguf, .pt, .pth, .ckpt, .pkl, .csv, .tsv, .jsonl)",
             path.display()
         )),
     }
@@ -165,6 +176,8 @@ pub fn inspect_path(path: &Path, opts: &InspectOptions) -> Result<InspectReport,
             pytorch::inspect_pytorch_zip(&actual_path, opts, opts.verify_integrity)?
         }
         FileFormat::Pickle => pytorch::inspect_raw_pickle(&actual_path, opts)?,
+        FileFormat::Parquet => columnar::inspect_parquet(&actual_path, opts)?,
+        FileFormat::ArrowIpc => columnar::inspect_arrow_ipc(&actual_path, opts)?,
         FileFormat::Csv => tabular::inspect_delimited(&actual_path, b',', "csv", opts)?,
         FileFormat::Tsv => tabular::inspect_delimited(&actual_path, b'\t', "tsv", opts)?,
         FileFormat::Jsonl => tabular::inspect_jsonl(&actual_path, opts)?,
@@ -197,6 +210,8 @@ pub fn slice_tensor_or_table(
         FileFormat::Pickle => Err(
             "tensor slicing is only supported for ZIP-serialized PyTorch checkpoints".to_string(),
         ),
+        FileFormat::Parquet => columnar::slice_parquet(&actual_path, selector, head),
+        FileFormat::ArrowIpc => columnar::slice_arrow_ipc(&actual_path, selector, head),
         FileFormat::Csv => tabular::slice_delimited(&actual_path, b',', selector, head),
         FileFormat::Tsv => tabular::slice_delimited(&actual_path, b'\t', selector, head),
         FileFormat::Jsonl => tabular::slice_jsonl(&actual_path, selector, head),

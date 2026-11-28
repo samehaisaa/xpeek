@@ -4,6 +4,8 @@ Single zero-dependency binary to inspect, profile, slice, and diff ML and scient
 
 ## Supported formats
 
+- `.parquet` (fast Thrift footer metadata with row-group null/codec summary, plus projected stats, embedding zero-norm checks, slice, and diff)
+- `.arrow`, `.ipc`, and `.feather` (Arrow IPC File and Stream formats, including Hugging Face datasets shards)
 - `.safetensors` and `.safetensors.index.json` (mmap header parse, zero copy, FP8/BF16/F16/F32/F64 stats)
 - `.pt`, `.pth`, `.ckpt`, and `.pkl` (non-executing pickle v0 to v5 VM, tiered security scan including nested `_load_from_bytes`, plus stats, slice, and diff on PyTorch ZIP checkpoints)
 - `.onnx` (streaming Protobuf wire reader skipping weight payloads in O(1), op histogram, input/output signatures, external data sidecar checks, plus stats, slice, and diff)

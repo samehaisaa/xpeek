@@ -2,21 +2,26 @@
 name = "xpeek"
 version = "0.0.1"
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.88"
 authors = ["Sameh Aissa"]
 description = "Fast zero-dependency CLI to inspect, profile, slice, and diff ML and scientific binary files"
 license = "MIT"
 repository = "https://github.com/samehaisaa/xpeek"
 readme = "README.md"
-keywords = ["cli", "machine-learning", "safetensors", "numpy", "gguf"]
+keywords = ["cli", "machine-learning", "parquet", "safetensors", "onnx"]
 categories = ["command-line-utilities", "science", "development-tools"]
 
 [dependencies]
+arrow-array = { version = "55", default-features = false }
+arrow-cast = { version = "55", default-features = false }
+arrow-ipc = { version = "55", default-features = false, features = ["lz4", "zstd"] }
+arrow-schema = { version = "55", default-features = false }
 clap = { version = "4", features = ["derive"] }
 csv = "1"
 globset = "0.4"
 half = "2"
 memmap2 = "0.9"
+parquet = { version = "55", default-features = false, features = ["arrow", "snap", "flate2", "lz4", "zstd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }

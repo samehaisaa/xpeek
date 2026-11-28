@@ -30,8 +30,22 @@ pub fn diff_paths(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Di
     let fmt_a = detect_format(path_a)?;
     let fmt_b = detect_format(path_b)?;
 
-    let is_table_a = matches!(fmt_a, FileFormat::Csv | FileFormat::Tsv | FileFormat::Jsonl);
-    let is_table_b = matches!(fmt_b, FileFormat::Csv | FileFormat::Tsv | FileFormat::Jsonl);
+    let is_table_a = matches!(
+        fmt_a,
+        FileFormat::Parquet
+            | FileFormat::ArrowIpc
+            | FileFormat::Csv
+            | FileFormat::Tsv
+            | FileFormat::Jsonl
+    );
+    let is_table_b = matches!(
+        fmt_b,
+        FileFormat::Parquet
+            | FileFormat::ArrowIpc
+            | FileFormat::Csv
+            | FileFormat::Tsv
+            | FileFormat::Jsonl
+    );
 
     let mut report = if is_table_a && is_table_b {
         diff_tables(path_a, path_b, opts)?
