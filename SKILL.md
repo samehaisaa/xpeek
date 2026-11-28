@@ -1,6 +1,6 @@
 ---
 name: xpeek
-description: Inspect, profile, slice, and diff ML and scientific binary files (.safetensors, .npy, .npz, .gguf, .csv, .tsv, .jsonl) without writing ad-hoc Python scripts or loading multi-GB files into memory.
+description: Inspect, profile, slice, check, and diff ML and scientific binary files (.safetensors, .pt, .pth, .ckpt, .pkl, .npy, .npz, .gguf, .csv, .tsv, .jsonl) without writing ad-hoc Python scripts or loading multi-GB files into memory.
 ---
 
 # xpeek
@@ -11,6 +11,8 @@ Use `xpeek` instead of `Read` or `python -c` when inspecting binary ML/data file
 
 - Fast metadata/schema inspect (<20 ms, header/mmap only):
   `xpeek <file> --agent`
+- Integrity and PyTorch pickle security check (zero code execution):
+  `xpeek check <file> --agent`
 - Numeric statistics, quantiles, and NaN/Inf/zero anomaly check:
   `xpeek stats <file> --agent`
 - Safe bounded preview of rows or tensor values:

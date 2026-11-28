@@ -2,9 +2,10 @@
 
 Single zero-dependency binary to inspect, profile, slice, and diff ML and scientific data files in milliseconds, built for both human terminals and coding agents.
 
-## Supported formats (v0.0.1)
+## Supported formats
 
-- `.safetensors` and `.safetensors.index.json` (mmap header parse, zero copy)
+- `.safetensors` and `.safetensors.index.json` (mmap header parse, zero copy, FP8/BF16/F16/F32/F64 stats)
+- `.pt`, `.pth`, `.ckpt`, and `.pkl` (non-executing pickle v0 to v5 VM, tiered security scan including nested `_load_from_bytes`, plus stats, slice, and diff on PyTorch ZIP checkpoints)
 - `.npy` and `.npz` (v1/v2/v3 headers, streaming zip peek without full decompression)
 - `.gguf` (v1/v2/v3 header and metadata parser)
 - `.csv`, `.tsv`, and `.jsonl` (streaming type inference, null/NaN checks, sparklines)
@@ -15,7 +16,11 @@ Single zero-dependency binary to inspect, profile, slice, and diff ML and scient
 ```bash
 # Header/mmap metadata inspection (<20 ms)
 xpeek model.safetensors
+xpeek checkpoint.pt
 xpeek weights.gguf --filter "*attn*"
+
+# Integrity and security check (exit 0 clean, 1 error/danger, 2 warnings)
+xpeek check checkpoint.pt
 
 # Numeric statistics, sparklines, and NaN/Inf/zero checks
 xpeek stats embeddings.npy
@@ -27,6 +32,7 @@ xpeek slice train.csv score,label --head 5
 
 # Numerical and schema diff (exit 1 on tolerance failure)
 xpeek diff v1.safetensors v2.safetensors --atol 1e-4
+xpeek diff model.pt model.safetensors --atol 1e-4
 
 # Compact output for coding agents or scripts
 xpeek model.safetensors --agent

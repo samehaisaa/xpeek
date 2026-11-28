@@ -1,5 +1,5 @@
 use crate::formats::{InspectOptions, NamedTensorData};
-use crate::ir::{Anomaly, ArtifactPayload, InspectReport, TensorInfo};
+use crate::ir::{Anomaly, ArtifactPayload, InspectReport, Severity, TensorInfo};
 use crate::stats::{
     decode_values_from_raw_bytes, detect_numeric_anomalies, dtype_byte_size, stats_from_raw_bytes,
 };
@@ -142,6 +142,22 @@ pub fn inspect_npy(path: &Path, opts: &InspectOptions) -> Result<InspectReport, 
         .and_then(|s| s.to_str())
         .unwrap_or("array")
         .to_string();
+
+    if opts.verify_integrity {
+        if let Some(elem_size) = dtype_byte_size(&hdr.dtype) {
+            let expected = numel.saturating_mul(elem_size as u64);
+            if payload_bytes < expected {
+                anomalies.push(Anomaly {
+                    severity: Severity::Error,
+                    code: "truncated_payload".to_string(),
+                    target: name.clone(),
+                    message: format!(
+                        "payload has {payload_bytes} bytes, expected at least {expected}"
+                    ),
+                });
+            }
+        }
+    }
 
     let stats = if opts.with_stats && hdr.data_offset <= mmap.len() {
         let s = stats_from_raw_bytes(

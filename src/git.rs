@@ -3,13 +3,15 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const LFS_EXTENSIONS: [&str; 10] = [
+const LFS_EXTENSIONS: [&str; 12] = [
     "*.safetensors",
     "*.npy",
     "*.npz",
     "*.gguf",
     "*.pt",
     "*.pth",
+    "*.ckpt",
+    "*.pkl",
     "*.onnx",
     "*.parquet",
     "*.arrow",

@@ -1,6 +1,8 @@
 use crate::formats::{InspectOptions, NamedTensorData};
-use crate::ir::{Anomaly, ArtifactPayload, InspectReport, TensorInfo};
-use crate::stats::{decode_values_from_raw_bytes, detect_numeric_anomalies, stats_from_raw_bytes};
+use crate::ir::{Anomaly, ArtifactPayload, InspectReport, Severity, TensorInfo};
+use crate::stats::{
+    decode_values_from_raw_bytes, detect_numeric_anomalies, dtype_byte_size, stats_from_raw_bytes,
+};
 use globset::Glob;
 use memmap2::Mmap;
 use serde_json::Value;
@@ -181,6 +183,31 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
                 .checked_add(t.end)
                 .map(|end| end <= mmap.len())
                 .unwrap_or(false);
+        if opts.verify_integrity {
+            if !bounds_ok {
+                anomalies.push(Anomaly {
+                    severity: Severity::Error,
+                    code: "bad_offsets".to_string(),
+                    target: t.name.clone(),
+                    message: format!(
+                        "data_offsets [{}, {}] out of bounds for {}-byte file",
+                        t.start,
+                        t.end,
+                        mmap.len()
+                    ),
+                });
+            } else if let Some(elem_size) = dtype_byte_size(&t.dtype) {
+                let expected = numel.saturating_mul(elem_size as u64);
+                if nbytes != expected {
+                    anomalies.push(Anomaly {
+                        severity: Severity::Error,
+                        code: "size_mismatch".to_string(),
+                        target: t.name.clone(),
+                        message: format!("expected {expected} bytes for shape/dtype, got {nbytes}"),
+                    });
+                }
+            }
+        }
         let stats = if opts.with_stats && bounds_ok {
             let slice = &mmap[data_offset + t.start..data_offset + t.end];
             let s = stats_from_raw_bytes(slice, &t.dtype, false, opts.max_elements);

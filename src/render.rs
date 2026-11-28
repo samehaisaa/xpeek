@@ -59,6 +59,9 @@ fn render_inspect_human(r: &InspectReport) -> String {
                     SecurityStatus::Danger => "DANGER",
                 };
                 let _ = writeln!(out, "Security: {tag} ({})", sec.summary);
+                for f in &sec.findings {
+                    let _ = writeln!(out, "  - {f}");
+                }
             }
             if !dtype_counts.is_empty() {
                 let dts: Vec<String> = dtype_counts
@@ -254,6 +257,12 @@ fn render_inspect_agent(r: &InspectReport) -> String {
     let _ = writeln!(out, "size_bytes: {}", r.size_bytes);
     if let Some(sec) = &r.security {
         let _ = writeln!(out, "security: {:?} ({})", sec.status, sec.summary);
+        if !sec.findings.is_empty() {
+            let _ = writeln!(out, "security_findings:");
+            for f in &sec.findings {
+                let _ = writeln!(out, "  - {f}");
+            }
+        }
     }
     match &r.payload {
         ArtifactPayload::TensorTree {
@@ -367,6 +376,12 @@ fn render_inspect_textconv(r: &InspectReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "format: {}", r.format);
     let _ = writeln!(out, "size_bytes: {}", r.size_bytes);
+    if let Some(sec) = &r.security {
+        let _ = writeln!(out, "security: {:?}", sec.status);
+        for f in &sec.findings {
+            let _ = writeln!(out, "security_finding: {f}");
+        }
+    }
     match &r.payload {
         ArtifactPayload::TensorTree {
             tensor_count,

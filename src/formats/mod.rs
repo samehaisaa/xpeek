@@ -1,5 +1,7 @@
 pub mod gguf;
 pub mod numpy;
+pub mod pickle;
+pub mod pytorch;
 pub mod safetensors;
 pub mod tabular;
 
@@ -9,6 +11,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use zip::ZipArchive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileFormat {
@@ -17,6 +20,8 @@ pub enum FileFormat {
     Npy,
     Npz,
     Gguf,
+    PyTorchZip,
+    Pickle,
     Csv,
     Tsv,
     Jsonl,
@@ -25,6 +30,7 @@ pub enum FileFormat {
 #[derive(Debug, Clone)]
 pub struct InspectOptions {
     pub with_stats: bool,
+    pub verify_integrity: bool,
     pub filter: Option<String>,
     pub limit: usize,
     pub max_elements: usize,
@@ -35,6 +41,7 @@ impl Default for InspectOptions {
     fn default() -> Self {
         Self {
             with_stats: false,
+            verify_integrity: false,
             filter: None,
             limit: 40,
             max_elements: 250_000,
@@ -63,6 +70,27 @@ pub fn detect_format(path: &Path) -> Result<FileFormat, String> {
             if n >= 4 && &magic[..4] == b"GGUF" {
                 return Ok(FileFormat::Gguf);
             }
+            if n >= 4 && (&magic[..4] == b"PK\x03\x04" || &magic[..4] == b"PK\x05\x06") {
+                if let Ok(zf) = File::open(path) {
+                    if let Ok(mut archive) = ZipArchive::new(zf) {
+                        if pytorch::find_zip_data_pkl(&mut archive).is_some() {
+                            return Ok(FileFormat::PyTorchZip);
+                        }
+                        let has_npy = (0..archive.len()).any(|i| {
+                            archive
+                                .by_index(i)
+                                .map(|e| e.name().ends_with(".npy"))
+                                .unwrap_or(false)
+                        });
+                        if has_npy {
+                            return Ok(FileFormat::Npz);
+                        }
+                    }
+                }
+            }
+            if n >= 2 && magic[0] == 0x80 && (2..=5).contains(&magic[1]) {
+                return Ok(FileFormat::Pickle);
+            }
         }
     }
 
@@ -77,11 +105,12 @@ pub fn detect_format(path: &Path) -> Result<FileFormat, String> {
         "npy" => Ok(FileFormat::Npy),
         "npz" => Ok(FileFormat::Npz),
         "gguf" => Ok(FileFormat::Gguf),
+        "pt" | "pth" | "ckpt" | "pkl" | "pickle" => Ok(FileFormat::Pickle),
         "csv" => Ok(FileFormat::Csv),
         "tsv" => Ok(FileFormat::Tsv),
         "jsonl" | "ndjson" => Ok(FileFormat::Jsonl),
         _ => Err(format!(
-            "unsupported format for '{}' (supported: .safetensors, .npy, .npz, .gguf, .csv, .tsv, .jsonl)",
+            "unsupported format for '{}' (supported: .safetensors, .npy, .npz, .gguf, .pt, .pth, .ckpt, .pkl, .csv, .tsv, .jsonl)",
             path.display()
         )),
     }
@@ -128,6 +157,10 @@ pub fn inspect_path(path: &Path, opts: &InspectOptions) -> Result<InspectReport,
         FileFormat::Npy => numpy::inspect_npy(&actual_path, opts)?,
         FileFormat::Npz => numpy::inspect_npz(&actual_path, opts)?,
         FileFormat::Gguf => gguf::inspect(&actual_path, opts)?,
+        FileFormat::PyTorchZip => {
+            pytorch::inspect_pytorch_zip(&actual_path, opts, opts.verify_integrity)?
+        }
+        FileFormat::Pickle => pytorch::inspect_raw_pickle(&actual_path, opts)?,
         FileFormat::Csv => tabular::inspect_delimited(&actual_path, b',', "csv", opts)?,
         FileFormat::Tsv => tabular::inspect_delimited(&actual_path, b'\t', "tsv", opts)?,
         FileFormat::Jsonl => tabular::inspect_jsonl(&actual_path, opts)?,
@@ -155,6 +188,10 @@ pub fn slice_tensor_or_table(
         FileFormat::Safetensors => safetensors::slice_tensor(&actual_path, selector, head),
         FileFormat::Npy => numpy::slice_npy(&actual_path, head),
         FileFormat::Npz => numpy::slice_npz(&actual_path, selector, head),
+        FileFormat::PyTorchZip => pytorch::slice_pytorch_zip(&actual_path, selector, head),
+        FileFormat::Pickle => Err(
+            "tensor slicing is only supported for ZIP-serialized PyTorch checkpoints".to_string(),
+        ),
         FileFormat::Csv => tabular::slice_delimited(&actual_path, b',', selector, head),
         FileFormat::Tsv => tabular::slice_delimited(&actual_path, b'\t', selector, head),
         FileFormat::Jsonl => tabular::slice_jsonl(&actual_path, selector, head),
@@ -192,6 +229,8 @@ pub fn load_named_tensors(
         FileFormat::Npy => numpy::load_npy_for_diff(&actual_path, max_elements),
         FileFormat::Npz => numpy::load_npz_for_diff(&actual_path, max_elements),
         FileFormat::Gguf => gguf::load_for_diff(&actual_path),
+        FileFormat::PyTorchZip => pytorch::load_pytorch_zip_for_diff(&actual_path, max_elements),
+        FileFormat::Pickle => pytorch::load_raw_pickle_for_diff(&actual_path),
         _ => Err(format!(
             "tensor diff is not supported for format {:?}; use tabular diff for CSV/TSV/JSONL",
             fmt

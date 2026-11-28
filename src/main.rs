@@ -64,6 +64,12 @@ enum Commands {
         #[arg(long, default_value_t = 250_000)]
         max_elements: usize,
     },
+    /// Validate file integrity, security opcodes (PyTorch/pickle), and numeric anomalies
+    Check {
+        file: PathBuf,
+        #[arg(long, default_value_t = 250_000)]
+        max_elements: usize,
+    },
     /// Deterministic canonical summary for git diff textconv drivers
     Textconv { file: PathBuf },
     /// Configure git diff textconv driver in .git/info/attributes (LFS-aware)
@@ -134,6 +140,20 @@ fn main() -> ExitCode {
             diff_paths(file_a, file_b, &opts).map(|r| {
                 let code = if r.passed { 0 } else { 1 };
                 (render_diff(&r, mode), code)
+            })
+        }
+        Some(Commands::Check { file, max_elements }) => {
+            let opts = InspectOptions {
+                with_stats: true,
+                verify_integrity: true,
+                filter: cli.filter.clone(),
+                limit: 0,
+                max_elements: *max_elements,
+                ..Default::default()
+            };
+            inspect_path(file, &opts).map(|r| {
+                let code = r.exit_code();
+                (render_inspect(&r, mode), code)
             })
         }
         Some(Commands::Textconv { file }) => {
