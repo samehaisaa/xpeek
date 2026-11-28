@@ -1,5 +1,5 @@
 use crate::formats::{InspectOptions, NamedTensorData};
-use crate::ir::{ArtifactPayload, InspectReport, TensorInfo};
+use crate::ir::{truncate_head, ArtifactPayload, InspectReport, TensorInfo};
 use globset::Glob;
 use memmap2::Mmap;
 use std::collections::BTreeMap;
@@ -180,12 +180,7 @@ fn parse_gguf(mmap: &[u8]) -> Result<ParsedGguf, String> {
             && !key.starts_with("tokenizer.ggml.scores")
             && !key.starts_with("tokenizer.ggml.token_type")
         {
-            let clipped = if val.len() > 80 {
-                format!("{}...", &val[..77])
-            } else {
-                val
-            };
-            metadata.insert(key, clipped);
+            metadata.insert(key, truncate_head(&val, 80));
         }
     }
 
@@ -235,6 +230,9 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
         .metadata()
         .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
         .len();
+    if size_bytes < 4 {
+        return Err("invalid GGUF file: smaller than 4-byte magic".to_string());
+    }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
 
     let ParsedGguf {
@@ -310,6 +308,13 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
 
 pub fn load_for_diff(path: &Path) -> Result<(String, Vec<NamedTensorData>), String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    if size_bytes < 4 {
+        return Err("invalid GGUF file: smaller than 4-byte magic".to_string());
+    }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
     let ParsedGguf {
         version, tensors, ..

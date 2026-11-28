@@ -124,6 +124,9 @@ pub fn inspect_npy(path: &Path, opts: &InspectOptions) -> Result<InspectReport, 
         .metadata()
         .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
         .len();
+    if size_bytes < 10 {
+        return Err("invalid .npy file: smaller than 10-byte header".to_string());
+    }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
     let hdr = parse_npy_header(&mmap)?;
 
@@ -337,6 +340,13 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize, String
 
 pub fn slice_npy(path: &Path, head: usize) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    if size_bytes < 10 {
+        return Err("invalid .npy file: smaller than 10-byte header".to_string());
+    }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
     let hdr = parse_npy_header(&mmap)?;
     let vals =
@@ -404,6 +414,13 @@ pub fn load_npy_for_diff(
     max_elements: usize,
 ) -> Result<(String, Vec<NamedTensorData>), String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    if size_bytes < 10 {
+        return Err("invalid .npy file: smaller than 10-byte header".to_string());
+    }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
     let hdr = parse_npy_header(&mmap)?;
     let values = decode_values_from_raw_bytes(

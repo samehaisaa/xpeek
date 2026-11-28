@@ -1,5 +1,5 @@
 use crate::formats::InspectOptions;
-use crate::ir::{Anomaly, ArtifactPayload, ColumnInfo, InspectReport};
+use crate::ir::{truncate_head, Anomaly, ArtifactPayload, ColumnInfo, InspectReport};
 use crate::stats::{detect_numeric_anomalies, StatsAccumulator};
 use globset::Glob;
 use serde_json::Value;
@@ -128,10 +128,7 @@ impl ColTracker {
             Vec::new()
         };
         for (val, _) in &mut top_values {
-            if val.len() > 24 {
-                val.truncate(21);
-                val.push_str("...");
-            }
+            *val = truncate_head(val, 24);
         }
 
         ColumnInfo {
@@ -294,10 +291,24 @@ pub fn inspect_jsonl(path: &Path, opts: &InspectOptions) -> Result<InspectReport
         }
     }
 
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
     let mut anomalies = Vec::new();
     let total_cols = key_order.len();
     let mut columns = Vec::new();
     for k in key_order {
+        if let Some(m) = &matcher {
+            if !m.is_match(&k) {
+                continue;
+            }
+        }
         if let Some(tr) = trackers.remove(&k) {
             columns.push(tr.finish(opts.with_stats, &mut anomalies));
         }
@@ -383,19 +394,11 @@ pub fn slice_jsonl(path: &Path, _selector: Option<&str>, head: usize) -> Result<
     let mut out = Vec::new();
     for line in reader.lines().take(head) {
         let line = line.map_err(|e| format!("read error: {e}"))?;
-        if line.len() > 240 {
-            out.push(format!("{}...", &line[..237]));
-        } else {
-            out.push(line);
-        }
+        out.push(truncate_head(&line, 240));
     }
     Ok(out.join("\n"))
 }
 
 fn clip_cell(s: &str) -> String {
-    if s.len() > 48 {
-        format!("{}...", &s[..45])
-    } else {
-        s.to_string()
-    }
+    truncate_head(s, 48)
 }

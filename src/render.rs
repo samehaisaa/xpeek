@@ -1,6 +1,6 @@
 use crate::ir::{
-    format_shape, human_bytes, human_count, ArtifactPayload, DiffReport, InspectReport,
-    SecurityStatus, Severity,
+    format_shape, human_bytes, human_count, truncate_tail, ArtifactPayload, DiffReport,
+    InspectReport, SecurityStatus, Severity,
 };
 use std::fmt::Write;
 
@@ -485,13 +485,7 @@ fn render_diff_agent(r: &DiffReport) -> String {
 }
 
 fn clip_name(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else if max > 3 {
-        format!("...{}", &s[s.len() - (max - 3)..])
-    } else {
-        s[..max].to_string()
-    }
+    truncate_tail(s, max)
 }
 
 fn fmt_opt(v: Option<f64>) -> String {

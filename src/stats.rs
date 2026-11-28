@@ -275,11 +275,47 @@ pub fn dtype_byte_size(dtype: &str) -> Option<usize> {
 }
 
 #[inline]
+fn decode_f8_e4m3fn(byte: u8) -> f64 {
+    let sign = if (byte & 0x80) != 0 { -1.0 } else { 1.0 };
+    let exp = (byte >> 3) & 0x0F;
+    let mant = byte & 0x07;
+    if exp == 0x0F && mant == 0x07 {
+        return f64::NAN;
+    }
+    if exp == 0 {
+        sign * (mant as f64 / 8.0) * 2.0_f64.powi(-6)
+    } else {
+        sign * (1.0 + mant as f64 / 8.0) * 2.0_f64.powi(exp as i32 - 7)
+    }
+}
+
+#[inline]
+fn decode_f8_e5m2(byte: u8) -> f64 {
+    let sign = if (byte & 0x80) != 0 { -1.0 } else { 1.0 };
+    let exp = (byte >> 2) & 0x1F;
+    let mant = byte & 0x03;
+    if exp == 0x1F {
+        return if mant == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        };
+    }
+    if exp == 0 {
+        sign * (mant as f64 / 4.0) * 2.0_f64.powi(-14)
+    } else {
+        sign * (1.0 + mant as f64 / 4.0) * 2.0_f64.powi(exp as i32 - 15)
+    }
+}
+
+#[inline]
 pub fn decode_scalar(b: &[u8], dtype: &str, big_endian: bool) -> Option<f64> {
     match dtype {
         "bool" => Some(if b[0] != 0 { 1.0 } else { 0.0 }),
         "i8" => Some((b[0] as i8) as f64),
         "u8" => Some(b[0] as f64),
+        "f8_e4m3" => Some(decode_f8_e4m3fn(b[0])),
+        "f8_e5m2" => Some(decode_f8_e5m2(b[0])),
         "i16" => {
             let arr = [b[0], b[1]];
             Some(if big_endian {

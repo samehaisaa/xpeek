@@ -125,6 +125,9 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
         .metadata()
         .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
         .len();
+    if size_bytes < 8 {
+        return Err("invalid safetensors file: smaller than 8-byte header length".to_string());
+    }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
 
     let ParsedHeader {
@@ -173,7 +176,12 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     let mut tensors = Vec::with_capacity(show_count);
     for (t, numel) in matched.into_iter().take(show_count) {
         let nbytes = t.end.saturating_sub(t.start) as u64;
-        let stats = if opts.with_stats && data_offset + t.end <= mmap.len() {
+        let bounds_ok = t.start <= t.end
+            && data_offset
+                .checked_add(t.end)
+                .map(|end| end <= mmap.len())
+                .unwrap_or(false);
+        let stats = if opts.with_stats && bounds_ok {
             let slice = &mmap[data_offset + t.start..data_offset + t.end];
             let s = stats_from_raw_bytes(slice, &t.dtype, false, opts.max_elements);
             if let Some(ref st) = s {
@@ -245,18 +253,29 @@ pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport
     }
     metadata.insert("shards".to_string(), shard_counts.len().to_string());
 
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
     let mut keys: Vec<(&String, &str)> = weight_map
         .iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k, s)))
+        .filter(|(k, _)| matcher.as_ref().map(|m| m.is_match(k)).unwrap_or(true))
         .collect();
     keys.sort_by(|a, b| a.0.cmp(b.0));
 
+    let total_matched = keys.len();
     let show = if opts.limit == 0 {
-        keys.len()
+        total_matched
     } else {
-        keys.len().min(opts.limit)
+        total_matched.min(opts.limit)
     };
-    let truncated = keys.len().saturating_sub(show);
+    let truncated = total_matched.saturating_sub(show);
     let tensors: Vec<TensorInfo> = keys
         .into_iter()
         .take(show)
@@ -278,7 +297,7 @@ pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport
         elapsed_ms: 0.0,
         security: None,
         payload: ArtifactPayload::TensorTree {
-            tensor_count: weight_map.len(),
+            tensor_count: total_matched,
             total_params: 0,
             dtype_counts: shard_counts,
             metadata,
@@ -292,6 +311,13 @@ pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport
 
 pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    if size_bytes < 8 {
+        return Err("invalid safetensors file: smaller than 8-byte header length".to_string());
+    }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
     let ParsedHeader {
         data_offset,
@@ -307,7 +333,22 @@ pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<
             .first()
             .ok_or_else(|| "no tensors in safetensors file".to_string())?,
     };
-    let slice = &mmap[data_offset + target.start..data_offset + target.end];
+    let slice_start = data_offset
+        .checked_add(target.start)
+        .ok_or_else(|| format!("tensor '{}' start offset overflow", target.name))?;
+    let slice_end = data_offset
+        .checked_add(target.end)
+        .ok_or_else(|| format!("tensor '{}' end offset overflow", target.name))?;
+    if target.start > target.end || slice_end > mmap.len() {
+        return Err(format!(
+            "tensor '{}' has out-of-bounds data_offsets [{}, {}] for {}-byte file",
+            target.name,
+            target.start,
+            target.end,
+            mmap.len()
+        ));
+    }
+    let slice = &mmap[slice_start..slice_end];
     let vals = decode_values_from_raw_bytes(slice, &target.dtype, false, head)
         .ok_or_else(|| format!("unsupported dtype '{}' for slicing", target.dtype))?;
     let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
@@ -326,6 +367,13 @@ pub fn load_for_diff(
     max_elements: usize,
 ) -> Result<(String, Vec<NamedTensorData>), String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    if size_bytes < 8 {
+        return Err("invalid safetensors file: smaller than 8-byte header length".to_string());
+    }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
     let ParsedHeader {
         data_offset,
@@ -334,7 +382,12 @@ pub fn load_for_diff(
     } = parse_header(&mmap)?;
     let mut out = Vec::with_capacity(raw_tensors.len());
     for t in raw_tensors {
-        let values = if data_offset + t.end <= mmap.len() {
+        let bounds_ok = t.start <= t.end
+            && data_offset
+                .checked_add(t.end)
+                .map(|end| end <= mmap.len())
+                .unwrap_or(false);
+        let values = if bounds_ok {
             decode_values_from_raw_bytes(
                 &mmap[data_offset + t.start..data_offset + t.end],
                 &t.dtype,

@@ -176,10 +176,40 @@ impl InspectReport {
         {
             return 1;
         }
+        if let Some(sec) = &self.security {
+            if matches!(sec.status, SecurityStatus::Warn) {
+                return 2;
+            }
+        }
         if !self.anomalies.is_empty() {
             return 2;
         }
         0
+    }
+}
+
+pub fn truncate_head(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else if max_chars > 3 {
+        let prefix: String = s.chars().take(max_chars - 3).collect();
+        format!("{prefix}...")
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+pub fn truncate_tail(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else if max_chars > 3 {
+        let skip = count - (max_chars - 3);
+        let suffix: String = s.chars().skip(skip).collect();
+        format!("...{suffix}")
+    } else {
+        s.chars().take(max_chars).collect()
     }
 }
 
