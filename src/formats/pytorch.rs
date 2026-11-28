@@ -454,10 +454,12 @@ pub fn inspect_pytorch_zip(
 
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut matched = Vec::new();
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
         if let Some(m) = &matcher {
             if !m.is_match(&t.name) {
                 continue;
@@ -519,6 +521,7 @@ pub fn inspect_pytorch_zip(
             tensor_count: total_matched,
             total_params,
             dtype_counts,
+            dtype_bytes,
             metadata,
             tensors,
             truncated,
@@ -559,10 +562,12 @@ pub fn inspect_raw_pickle(path: &Path, opts: &InspectOptions) -> Result<InspectR
 
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut matched = Vec::new();
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
         if let Some(m) = &matcher {
             if !m.is_match(&t.name) {
                 continue;
@@ -602,6 +607,7 @@ pub fn inspect_raw_pickle(path: &Path, opts: &InspectOptions) -> Result<InspectR
             tensor_count: total_matched,
             total_params,
             dtype_counts,
+            dtype_bytes,
             metadata,
             tensors,
             truncated,

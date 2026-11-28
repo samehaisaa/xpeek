@@ -1,7 +1,8 @@
 use crate::ir::{
-    format_shape, human_bytes, human_count, truncate_tail, ArtifactPayload, DiffReport,
-    InspectReport, SecurityStatus, Severity,
+    collapse_tensor_groups, format_shape, human_bytes, human_count, truncate_tail, ArtifactPayload,
+    DiffReport, InspectReport, SecurityStatus, Severity,
 };
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,63 +13,178 @@ pub enum OutputMode {
     Textconv,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderOptions {
+    pub color: bool,
+    pub group: bool,
+    pub limit: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Style {
+    enabled: bool,
+}
+
+impl Style {
+    fn new(enabled: bool) -> Self {
+        Self { enabled }
+    }
+
+    fn wrap(&self, code: &str, text: &str) -> String {
+        if self.enabled {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn bold(&self, s: &str) -> String {
+        self.wrap("1", s)
+    }
+
+    fn dim(&self, s: &str) -> String {
+        self.wrap("2", s)
+    }
+
+    fn cyan(&self, s: &str) -> String {
+        self.wrap("36", s)
+    }
+
+    fn blue(&self, s: &str) -> String {
+        self.wrap("34", s)
+    }
+
+    fn green_bold(&self, s: &str) -> String {
+        self.wrap("1;32", s)
+    }
+
+    fn yellow_bold(&self, s: &str) -> String {
+        self.wrap("1;33", s)
+    }
+
+    fn red_bold(&self, s: &str) -> String {
+        self.wrap("1;31", s)
+    }
+
+    fn green(&self, s: &str) -> String {
+        self.wrap("32", s)
+    }
+
+    fn yellow(&self, s: &str) -> String {
+        self.wrap("33", s)
+    }
+
+    fn red(&self, s: &str) -> String {
+        self.wrap("31", s)
+    }
+}
+
 pub fn render_inspect(report: &InspectReport, mode: OutputMode) -> String {
+    render_inspect_with_opts(report, mode, RenderOptions::default())
+}
+
+pub fn render_inspect_with_opts(
+    report: &InspectReport,
+    mode: OutputMode,
+    opts: RenderOptions,
+) -> String {
     match mode {
-        OutputMode::Json => serde_json::to_string_pretty(report)
-            .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")),
-        OutputMode::Agent => render_inspect_agent(report),
+        OutputMode::Json => {
+            if opts.group {
+                if let ArtifactPayload::TensorTree { tensors, .. } = &report.payload {
+                    let mut groups = collapse_tensor_groups(tensors);
+                    if opts.limit > 0 && groups.len() > opts.limit {
+                        groups.truncate(opts.limit);
+                    }
+                    let val = serde_json::json!({
+                        "report": report,
+                        "groups": groups,
+                    });
+                    return serde_json::to_string_pretty(&val)
+                        .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
+                }
+            }
+            serde_json::to_string_pretty(report)
+                .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+        }
+        OutputMode::Agent => render_inspect_agent(report, opts),
         OutputMode::Textconv => render_inspect_textconv(report),
-        OutputMode::Human => render_inspect_human(report),
+        OutputMode::Human => render_inspect_human(report, opts),
     }
 }
 
 pub fn render_diff(report: &DiffReport, mode: OutputMode) -> String {
+    render_diff_with_opts(report, mode, RenderOptions::default())
+}
+
+pub fn render_diff_with_opts(report: &DiffReport, mode: OutputMode, opts: RenderOptions) -> String {
     match mode {
         OutputMode::Json => serde_json::to_string_pretty(report)
             .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")),
         OutputMode::Agent => render_diff_agent(report),
-        OutputMode::Human | OutputMode::Textconv => render_diff_human(report),
+        OutputMode::Human | OutputMode::Textconv => render_diff_human(report, opts),
     }
 }
 
-fn render_inspect_human(r: &InspectReport) -> String {
+fn format_dtype_breakdown(
+    dtype_counts: &BTreeMap<String, usize>,
+    dtype_bytes: &BTreeMap<String, u64>,
+) -> String {
+    dtype_counts
+        .iter()
+        .map(
+            |(k, v)| match dtype_bytes.get(k).copied().filter(|&b| b > 0) {
+                Some(b) => format!("{k} ({v}, {})", human_bytes(b)),
+                None => format!("{k}:{v}"),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
+    let st = Style::new(opts.color);
+    let sep = st.dim("|");
     let mut out = String::new();
+
     match &r.payload {
         ArtifactPayload::TensorTree {
             tensor_count,
             total_params,
             dtype_counts,
+            dtype_bytes,
             metadata,
             tensors,
             truncated,
         } => {
             let _ = writeln!(
                 out,
-                "{}  {} | {} | {} tensors | {} params | {:.1} ms",
-                r.path,
-                r.format,
+                "{}  {} {sep} {} {sep} {} tensors {sep} {} params {sep} {}",
+                st.bold(&r.path),
+                st.cyan(&r.format),
                 human_bytes(r.size_bytes),
                 tensor_count,
                 human_count(*total_params),
-                r.elapsed_ms
+                st.dim(&format!("{:.1} ms", r.elapsed_ms))
             );
             if let Some(sec) = &r.security {
                 let tag = match sec.status {
-                    SecurityStatus::Safe => "SAFE",
-                    SecurityStatus::Warn => "WARN",
-                    SecurityStatus::Danger => "DANGER",
+                    SecurityStatus::Safe => st.green_bold("SAFE"),
+                    SecurityStatus::Warn => st.yellow_bold("WARN"),
+                    SecurityStatus::Danger => st.red_bold("DANGER"),
                 };
-                let _ = writeln!(out, "Security: {tag} ({})", sec.summary);
+                let _ = writeln!(out, "{} {tag} ({})", st.dim("Security:"), sec.summary);
                 for f in &sec.findings {
                     let _ = writeln!(out, "  - {f}");
                 }
             }
             if !dtype_counts.is_empty() {
-                let dts: Vec<String> = dtype_counts
-                    .iter()
-                    .map(|(k, v)| format!("{k}:{v}"))
-                    .collect();
-                let _ = writeln!(out, "Dtypes:   {}", dts.join(", "));
+                let _ = writeln!(
+                    out,
+                    "{}   {}",
+                    st.dim("Dtypes:"),
+                    format_dtype_breakdown(dtype_counts, dtype_bytes)
+                );
             }
             if !metadata.is_empty() {
                 let pairs: Vec<String> = metadata
@@ -76,56 +192,113 @@ fn render_inspect_human(r: &InspectReport) -> String {
                     .take(8)
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
-                let _ = writeln!(out, "Meta:     {}", pairs.join("  "));
+                let _ = writeln!(out, "{}     {}", st.dim("Meta:"), pairs.join("  "));
             }
             let has_stats = tensors.iter().any(|t| t.stats.is_some());
-            if has_stats {
-                let _ = writeln!(
-                    out,
-                    "\n  {:<36} {:<16} {:<6} {:>9} {:>9} {:>9}  {:<8}",
-                    "Tensor", "Shape", "Dtype", "Min", "Median", "Max", "Dist"
+            if opts.group && !has_stats {
+                let groups = collapse_tensor_groups(tensors);
+                let total_groups = groups.len();
+                let show = if opts.limit > 0 {
+                    total_groups.min(opts.limit)
+                } else {
+                    total_groups
+                };
+                let hidden = total_groups.saturating_sub(show);
+                let hdr = format!(
+                    "  {:<42} {:>5} {:<18} {:<8} {:>10}",
+                    "Tensor Group", "Count", "Shape", "Dtype", "Size"
                 );
-                for t in tensors {
-                    let name = clip_name(&t.name, 36);
-                    let shp = format_shape(&t.shape);
-                    if let Some(st) = &t.stats {
-                        let _ = writeln!(
-                            out,
-                            "  {:<36} {:<16} {:<6} {:>9} {:>9} {:>9}  {}",
-                            name,
-                            shp,
-                            t.dtype,
-                            fmt_opt(st.min),
-                            fmt_opt(st.median),
-                            fmt_opt(st.max),
-                            st.sparkline.as_deref().unwrap_or("")
-                        );
+                let _ = writeln!(out, "\n{}", st.dim(&hdr));
+                for g in groups.into_iter().take(show) {
+                    let count_str = if g.count > 1 {
+                        st.yellow(&format!("{:>5}", format!("x{}", g.count)))
                     } else {
-                        let _ = writeln!(out, "  {:<36} {:<16} {:<6}", name, shp, t.dtype);
-                    }
-                }
-            } else {
-                let _ = writeln!(
-                    out,
-                    "\n  {:<42} {:<18} {:<8} {:>10}",
-                    "Tensor", "Shape", "Dtype", "Size"
-                );
-                for t in tensors {
+                        st.dim(&format!("{:>5}", "1"))
+                    };
+                    let shape_str = st.blue(&format!("{:<18}", format_shape(&g.shape)));
+                    let dtype_str = st.cyan(&format!("{:<8}", g.dtype));
                     let _ = writeln!(
                         out,
-                        "  {:<42} {:<18} {:<8} {:>10}",
+                        "  {:<42} {} {} {} {:>10}",
+                        clip_name(&g.pattern, 42),
+                        count_str,
+                        shape_str,
+                        dtype_str,
+                        human_bytes(g.nbytes)
+                    );
+                }
+                if hidden > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {}",
+                        st.dim(&format!(
+                            "... ({hidden} more groups; use --limit 0 or --filter <glob>)"
+                        ))
+                    );
+                }
+            } else if has_stats {
+                let hdr = format!(
+                    "  {:<36} {:<16} {:<6} {:>9} {:>9} {:>9}  {:<8}",
+                    "Tensor", "Shape", "Dtype", "Min", "Median", "Max", "Dist"
+                );
+                let _ = writeln!(out, "\n{}", st.dim(&hdr));
+                for t in tensors {
+                    let name = clip_name(&t.name, 36);
+                    let shp = st.blue(&format!("{:<16}", format_shape(&t.shape)));
+                    let dt = st.cyan(&format!("{:<6}", t.dtype));
+                    if let Some(ns) = &t.stats {
+                        let spark = st.blue(ns.sparkline.as_deref().unwrap_or(""));
+                        let _ = writeln!(
+                            out,
+                            "  {:<36} {} {} {:>9} {:>9} {:>9}  {}",
+                            name,
+                            shp,
+                            dt,
+                            fmt_opt(ns.min),
+                            fmt_opt(ns.median),
+                            fmt_opt(ns.max),
+                            spark
+                        );
+                    } else {
+                        let _ = writeln!(out, "  {:<36} {} {}", name, shp, dt);
+                    }
+                }
+                if *truncated > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {}",
+                        st.dim(&format!(
+                            "... ({truncated} more; use --limit 0 or --filter <glob>)"
+                        ))
+                    );
+                }
+            } else {
+                let hdr = format!(
+                    "  {:<42} {:<18} {:<8} {:>10}",
+                    "Tensor", "Shape", "Dtype", "Size"
+                );
+                let _ = writeln!(out, "\n{}", st.dim(&hdr));
+                for t in tensors {
+                    let shp = st.blue(&format!("{:<18}", format_shape(&t.shape)));
+                    let dt = st.cyan(&format!("{:<8}", t.dtype));
+                    let _ = writeln!(
+                        out,
+                        "  {:<42} {} {} {:>10}",
                         clip_name(&t.name, 42),
-                        format_shape(&t.shape),
-                        t.dtype,
+                        shp,
+                        dt,
                         human_bytes(t.nbytes)
                     );
                 }
-            }
-            if *truncated > 0 {
-                let _ = writeln!(
-                    out,
-                    "  ... ({truncated} more; use --limit 0 or --filter <glob>)"
-                );
+                if *truncated > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {}",
+                        st.dim(&format!(
+                            "... ({truncated} more; use --group, --limit 0, or --filter <glob>)"
+                        ))
+                    );
+                }
             }
         }
         ArtifactPayload::Table {
@@ -143,13 +316,13 @@ fn render_inspect_human(r: &InspectReport) -> String {
             };
             let _ = writeln!(
                 out,
-                "{}  {} | {} | {} rows x {} cols | {:.1} ms",
-                r.path,
-                r.format,
+                "{}  {} {sep} {} {sep} {} rows x {} cols {sep} {}",
+                st.bold(&r.path),
+                st.cyan(&r.format),
                 human_bytes(r.size_bytes),
                 row_str,
                 cols,
-                r.elapsed_ms
+                st.dim(&format!("{:.1} ms", r.elapsed_ms))
             );
             if !metadata.is_empty() {
                 let pairs: Vec<String> = metadata
@@ -157,27 +330,29 @@ fn render_inspect_human(r: &InspectReport) -> String {
                     .take(8)
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
-                let _ = writeln!(out, "Meta:     {}", pairs.join("  "));
+                let _ = writeln!(out, "{}     {}", st.dim("Meta:"), pairs.join("  "));
             }
             let has_stats = columns.iter().any(|c| c.stats.is_some());
             if has_stats {
-                let _ = writeln!(
-                    out,
-                    "\n  {:<22} {:<8} {:>7} {:>10} {:>10} {:>10}  {:<8}",
+                let hdr = format!(
+                    "  {:<22} {:<10} {:>7} {:>10} {:>10} {:>10}  {:<8}",
                     "Column", "Type", "Nulls", "Min", "Median", "Max", "Dist"
                 );
+                let _ = writeln!(out, "\n{}", st.dim(&hdr));
                 for c in columns {
-                    if let Some(st) = &c.stats {
+                    let dt = st.cyan(&format!("{:<10}", c.dtype));
+                    if let Some(ns) = &c.stats {
+                        let spark = st.blue(ns.sparkline.as_deref().unwrap_or(""));
                         let _ = writeln!(
                             out,
-                            "  {:<22} {:<8} {:>7} {:>10} {:>10} {:>10}  {}",
+                            "  {:<22} {} {:>7} {:>10} {:>10} {:>10}  {}",
                             clip_name(&c.name, 22),
-                            c.dtype,
+                            dt,
                             c.null_count,
-                            fmt_opt(st.min),
-                            fmt_opt(st.median),
-                            fmt_opt(st.max),
-                            st.sparkline.as_deref().unwrap_or("")
+                            fmt_opt(ns.min),
+                            fmt_opt(ns.median),
+                            fmt_opt(ns.max),
+                            spark
                         );
                     } else {
                         let top: String = c
@@ -188,21 +363,22 @@ fn render_inspect_human(r: &InspectReport) -> String {
                             .join(", ");
                         let _ = writeln!(
                             out,
-                            "  {:<22} {:<8} {:>7}  {}",
+                            "  {:<22} {} {:>7}  {}",
                             clip_name(&c.name, 22),
-                            c.dtype,
+                            dt,
                             c.null_count,
                             top
                         );
                     }
                 }
             } else {
-                let _ = writeln!(
-                    out,
-                    "\n  {:<28} {:<10} {:>8}  Top values",
+                let hdr = format!(
+                    "  {:<28} {:<12} {:>8}  Top values",
                     "Column", "Type", "Nulls"
                 );
+                let _ = writeln!(out, "\n{}", st.dim(&hdr));
                 for c in columns {
+                    let dt = st.cyan(&format!("{:<12}", c.dtype));
                     let top: String = c
                         .top_values
                         .iter()
@@ -211,19 +387,78 @@ fn render_inspect_human(r: &InspectReport) -> String {
                         .join(", ");
                     let _ = writeln!(
                         out,
-                        "  {:<28} {:<10} {:>8}  {}",
+                        "  {:<28} {} {:>8}  {}",
                         clip_name(&c.name, 28),
-                        c.dtype,
+                        dt,
                         c.null_count,
                         top
                     );
                 }
             }
             if !sample_rows.is_empty() {
-                let _ = writeln!(out, "\nSample rows:");
+                let _ = writeln!(out, "\n{}", st.dim("Sample rows:"));
                 for row in sample_rows {
                     let _ = writeln!(out, "  {}", row.join(" | "));
                 }
+            }
+        }
+        ArtifactPayload::Directory {
+            total_files,
+            total_bytes,
+            entries,
+            truncated,
+        } => {
+            let _ = writeln!(
+                out,
+                "{}  {} {sep} {} files {sep} {} {sep} {}",
+                st.bold(&r.path),
+                st.cyan(&r.format),
+                total_files,
+                human_bytes(*total_bytes),
+                st.dim(&format!("{:.1} ms", r.elapsed_ms))
+            );
+            if let Some(sec) = &r.security {
+                let tag = match sec.status {
+                    SecurityStatus::Safe => st.green_bold("SAFE"),
+                    SecurityStatus::Warn => st.yellow_bold("WARN"),
+                    SecurityStatus::Danger => st.red_bold("DANGER"),
+                };
+                let _ = writeln!(out, "{} {tag} ({})", st.dim("Security:"), sec.summary);
+            }
+            if entries.is_empty() {
+                let _ = writeln!(out, "  {}", st.dim("(no supported ML/data files found)"));
+            } else {
+                let hdr = format!(
+                    "  {:<32} {:<20} {:>10}  {:<24} {:<6}",
+                    "File", "Format", "Size", "Summary", "Status"
+                );
+                let _ = writeln!(out, "\n{}", st.dim(&hdr));
+                for e in entries {
+                    let fmt_col = st.cyan(&format!("{:<20}", clip_name(&e.format, 20)));
+                    let status_raw = format!("{:<6}", e.status);
+                    let status_col = match e.status.as_str() {
+                        "SAFE" | "OK" => st.green_bold(&status_raw),
+                        "WARN" => st.yellow_bold(&status_raw),
+                        "DANGER" | "ERR" => st.red_bold(&status_raw),
+                        _ => status_raw,
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  {:<32} {} {:>10}  {:<24} {}",
+                        clip_name(&e.name, 32),
+                        fmt_col,
+                        human_bytes(e.size_bytes),
+                        clip_name(&e.summary, 24),
+                        status_col
+                    );
+                }
+            }
+            if *truncated > 0 {
+                let _ = writeln!(
+                    out,
+                    "  {}",
+                    st.dim(&format!("... ({truncated} more files; use --limit 0)"))
+                );
             }
         }
         ArtifactPayload::LfsPointer {
@@ -233,8 +468,9 @@ fn render_inspect_human(r: &InspectReport) -> String {
         } => {
             let _ = writeln!(
                 out,
-                "{}  git-lfs-pointer | {} | sha256:{} | local_blob={}",
-                r.path,
+                "{}  {} {sep} {} {sep} sha256:{} {sep} local_blob={}",
+                st.bold(&r.path),
+                st.cyan("git-lfs-pointer"),
                 human_bytes(*size_bytes),
                 &oid[..12.min(oid.len())],
                 resolved_local
@@ -243,22 +479,30 @@ fn render_inspect_human(r: &InspectReport) -> String {
     }
 
     if !r.anomalies.is_empty() {
-        let _ = writeln!(out, "\nFindings ({}):", r.anomalies.len());
+        let _ = writeln!(
+            out,
+            "\n{}",
+            st.bold(&format!("Findings ({}):", r.anomalies.len()))
+        );
         for a in &r.anomalies {
             let sev = match a.severity {
-                Severity::Warn => "WARN",
-                Severity::Error => "ERR ",
+                Severity::Warn => st.yellow_bold("WARN"),
+                Severity::Error => st.red_bold("ERR "),
             };
             let _ = writeln!(out, "  [{sev}] {}: {} ({})", a.target, a.message, a.code);
         }
     }
     if !r.next_hints.is_empty() {
-        let _ = writeln!(out, "\nNext: {}", r.next_hints.join("  |  "));
+        let _ = writeln!(
+            out,
+            "\n{}",
+            st.dim(&format!("Next: {}", r.next_hints.join("  |  ")))
+        );
     }
     out.trim_end().to_string()
 }
 
-fn render_inspect_agent(r: &InspectReport) -> String {
+fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "file: {}", r.path);
     let _ = writeln!(out, "format: {}", r.format);
@@ -277,6 +521,7 @@ fn render_inspect_agent(r: &InspectReport) -> String {
             tensor_count,
             total_params,
             dtype_counts,
+            dtype_bytes,
             metadata,
             tensors,
             truncated,
@@ -284,11 +529,11 @@ fn render_inspect_agent(r: &InspectReport) -> String {
             let _ = writeln!(out, "tensors_total: {tensor_count}");
             let _ = writeln!(out, "total_params: {total_params}");
             if !dtype_counts.is_empty() {
-                let dts: Vec<String> = dtype_counts
-                    .iter()
-                    .map(|(k, v)| format!("{k}:{v}"))
-                    .collect();
-                let _ = writeln!(out, "dtypes: [{}]", dts.join(", "));
+                let _ = writeln!(
+                    out,
+                    "dtypes: [{}]",
+                    format_dtype_breakdown(dtype_counts, dtype_bytes)
+                );
             }
             if !metadata.is_empty() {
                 let _ = writeln!(out, "meta:");
@@ -296,33 +541,59 @@ fn render_inspect_agent(r: &InspectReport) -> String {
                     let _ = writeln!(out, "  {k}: {v}");
                 }
             }
-            let _ = writeln!(out, "tensors:");
-            for t in tensors {
-                if let Some(st) = &t.stats {
-                    let _ = writeln!(
-                        out,
-                        "  - {{name: {}, shape: {}, dtype: {}, min: {}, med: {}, max: {}, nan: {}}}",
-                        t.name,
-                        format_shape(&t.shape),
-                        t.dtype,
-                        fmt_opt(st.min),
-                        fmt_opt(st.median),
-                        fmt_opt(st.max),
-                        st.nan_count
-                    );
+            let has_stats = tensors.iter().any(|t| t.stats.is_some());
+            if opts.group && !has_stats {
+                let groups = collapse_tensor_groups(tensors);
+                let show = if opts.limit > 0 {
+                    groups.len().min(opts.limit)
                 } else {
+                    groups.len()
+                };
+                let hidden = groups.len().saturating_sub(show);
+                let _ = writeln!(out, "tensor_groups:");
+                for g in groups.into_iter().take(show) {
                     let _ = writeln!(
                         out,
-                        "  - {{name: {}, shape: {}, dtype: {}, bytes: {}}}",
-                        t.name,
-                        format_shape(&t.shape),
-                        t.dtype,
-                        t.nbytes
+                        "  - {{pattern: {}, count: {}, shape: {}, dtype: {}, bytes: {}}}",
+                        g.pattern,
+                        g.count,
+                        format_shape(&g.shape),
+                        g.dtype,
+                        g.nbytes
                     );
                 }
-            }
-            if *truncated > 0 {
-                let _ = writeln!(out, "truncated: {truncated}");
+                if hidden > 0 {
+                    let _ = writeln!(out, "truncated_groups: {hidden}");
+                }
+            } else {
+                let _ = writeln!(out, "tensors:");
+                for t in tensors {
+                    if let Some(st) = &t.stats {
+                        let _ = writeln!(
+                            out,
+                            "  - {{name: {}, shape: {}, dtype: {}, min: {}, med: {}, max: {}, nan: {}}}",
+                            t.name,
+                            format_shape(&t.shape),
+                            t.dtype,
+                            fmt_opt(st.min),
+                            fmt_opt(st.median),
+                            fmt_opt(st.max),
+                            st.nan_count
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  - {{name: {}, shape: {}, dtype: {}, bytes: {}}}",
+                            t.name,
+                            format_shape(&t.shape),
+                            t.dtype,
+                            t.nbytes
+                        );
+                    }
+                }
+                if *truncated > 0 {
+                    let _ = writeln!(out, "truncated: {truncated}");
+                }
             }
         }
         ArtifactPayload::Table {
@@ -362,6 +633,25 @@ fn render_inspect_agent(r: &InspectReport) -> String {
                         c.name, c.dtype, c.null_count
                     );
                 }
+            }
+        }
+        ArtifactPayload::Directory {
+            total_files,
+            entries,
+            truncated,
+            ..
+        } => {
+            let _ = writeln!(out, "files_total: {total_files}");
+            let _ = writeln!(out, "files:");
+            for e in entries {
+                let _ = writeln!(
+                    out,
+                    "  - {{name: {}, format: {}, bytes: {}, summary: \"{}\", status: {}}}",
+                    e.name, e.format, e.size_bytes, e.summary, e.status
+                );
+            }
+            if *truncated > 0 {
+                let _ = writeln!(out, "truncated: {truncated}");
             }
         }
         ArtifactPayload::LfsPointer {
@@ -437,6 +727,15 @@ fn render_inspect_textconv(r: &InspectReport) -> String {
                 );
             }
         }
+        ArtifactPayload::Directory { entries, .. } => {
+            for e in entries {
+                let _ = writeln!(
+                    out,
+                    "file {} format={} bytes={} status={}",
+                    e.name, e.format, e.size_bytes, e.status
+                );
+            }
+        }
         ArtifactPayload::LfsPointer {
             oid, size_bytes, ..
         } => {
@@ -447,40 +746,64 @@ fn render_inspect_textconv(r: &InspectReport) -> String {
     out
 }
 
-fn render_diff_human(r: &DiffReport) -> String {
+fn render_diff_human(r: &DiffReport, opts: RenderOptions) -> String {
+    let st = Style::new(opts.color);
+    let sep = st.dim("|");
     let mut out = String::new();
-    let status = if r.passed { "PASS" } else { "FAIL" };
+    let status = if r.passed {
+        st.green_bold("PASS")
+    } else {
+        st.red_bold("FAIL")
+    };
     let _ = writeln!(
         out,
-        "diff  {} -> {}  ({} vs {}) | {} | {:.1} ms",
-        r.path_a, r.path_b, r.format_a, r.format_b, status, r.elapsed_ms
+        "{}  {} -> {}  ({} vs {}) {sep} {} {sep} {}",
+        st.bold("diff"),
+        st.bold(&r.path_a),
+        st.bold(&r.path_b),
+        st.cyan(&r.format_a),
+        st.cyan(&r.format_b),
+        status,
+        st.dim(&format!("{:.1} ms", r.elapsed_ms))
     );
     for n in &r.notes {
-        let _ = writeln!(out, "  note: {n}");
+        let _ = writeln!(out, "  {} {n}", st.dim("note:"));
     }
     if !r.added.is_empty() {
-        let _ = writeln!(out, "  added ({}): {}", r.added.len(), r.added.join(", "));
+        let _ = writeln!(
+            out,
+            "  {} {}",
+            st.green(&format!("added ({}):", r.added.len())),
+            r.added.join(", ")
+        );
     }
     if !r.removed.is_empty() {
         let _ = writeln!(
             out,
-            "  removed ({}): {}",
-            r.removed.len(),
+            "  {} {}",
+            st.red(&format!("removed ({}):", r.removed.len())),
             r.removed.join(", ")
         );
     }
     if !r.entries.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n  {:<32} {:<10} {:>11} {:>11} {:>10}",
+        let hdr = format!(
+            "  {:<32} {:<14} {:>11} {:>11} {:>10}",
             "Name", "Status", "MaxAbs", "MaxRel", "CosSim"
         );
+        let _ = writeln!(out, "\n{}", st.dim(&hdr));
         for e in &r.entries {
+            let raw_st = format!("{:<14}", e.status);
+            let styled_st = match e.status.as_str() {
+                "exact" | "schema_match" => st.green(&raw_st),
+                "changed" | "dtype_changed" => st.yellow(&raw_st),
+                "fail" | "shape_mismatch" => st.red_bold(&raw_st),
+                _ => raw_st,
+            };
             let _ = writeln!(
                 out,
-                "  {:<32} {:<10} {:>11} {:>11} {:>10}",
+                "  {:<32} {} {:>11} {:>11} {:>10}",
                 clip_name(&e.name, 32),
-                e.status,
+                styled_st,
                 fmt_sci(e.max_abs),
                 fmt_sci(e.max_rel),
                 fmt_opt(e.cosine_sim)

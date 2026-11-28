@@ -148,6 +148,7 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
 
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut matched = Vec::new();
     let mut anomalies: Vec<Anomaly> = Vec::new();
 
@@ -157,8 +158,10 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
             .iter()
             .copied()
             .fold(1u64, |acc, d| acc.saturating_mul(d));
+        let t_bytes = t.end.saturating_sub(t.start) as u64;
         total_params = total_params.saturating_add(numel);
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t_bytes;
         if let Some(m) = &matcher {
             if !m.is_match(&t.name) {
                 continue;
@@ -248,6 +251,7 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
             tensor_count: total_matched,
             total_params,
             dtype_counts,
+            dtype_bytes,
             metadata,
             tensors,
             truncated,
@@ -327,6 +331,7 @@ pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport
             tensor_count: total_matched,
             total_params: 0,
             dtype_counts: shard_counts,
+            dtype_bytes: BTreeMap::new(),
             metadata,
             tensors,
             truncated,

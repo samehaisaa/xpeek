@@ -18,12 +18,17 @@ Single zero-dependency binary to inspect, profile, slice, and diff ML and scient
 
 ```bash
 # Header/mmap metadata inspection (<20 ms)
-xpeek model.safetensors
+xpeek model.safetensors --group
 xpeek checkpoint.pt
 xpeek weights.gguf --filter "*attn*"
+xpeek ./checkpoints/
 
-# Integrity and security check (exit 0 clean, 1 error/danger, 2 warnings)
+# Integrity and security check on a file or directory (exit 0 clean, 1 error/danger, 2 warnings)
 xpeek check checkpoint.pt
+xpeek check ./checkpoints/ -r
+
+# Pipe from stdin
+git show HEAD:embeddings.npy | xpeek -
 
 # Numeric statistics, sparklines, and NaN/Inf/zero checks
 xpeek stats embeddings.npy

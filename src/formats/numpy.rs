@@ -185,6 +185,8 @@ pub fn inspect_npy(path: &Path, opts: &InspectOptions) -> Result<InspectReport, 
     );
     let mut dtype_counts = BTreeMap::new();
     dtype_counts.insert(hdr.dtype.clone(), 1);
+    let mut dtype_bytes = BTreeMap::new();
+    dtype_bytes.insert(hdr.dtype.clone(), payload_bytes);
 
     Ok(InspectReport {
         path: path.display().to_string(),
@@ -196,6 +198,7 @@ pub fn inspect_npy(path: &Path, opts: &InspectOptions) -> Result<InspectReport, 
             tensor_count: 1,
             total_params: numel,
             dtype_counts,
+            dtype_bytes,
             metadata,
             tensors: vec![TensorInfo {
                 name,
@@ -249,6 +252,7 @@ pub fn inspect_npz(path: &Path, opts: &InspectOptions) -> Result<InspectReport, 
 
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut tensors = Vec::new();
     let mut anomalies = Vec::new();
     let mut matched_total = 0usize;
@@ -270,8 +274,10 @@ pub fn inspect_npz(path: &Path, opts: &InspectOptions) -> Result<InspectReport, 
             Err(_) => (Vec::new(), "bytes".to_string(), false, 0),
         };
         let numel = shape.iter().copied().fold(1u64, |a, d| a.saturating_mul(d));
+        let entry_nbytes = uncompressed.saturating_sub(hdr_offset as u64);
         total_params = total_params.saturating_add(numel);
         *dtype_counts.entry(dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(dtype.clone()).or_insert(0) += entry_nbytes;
 
         if let Some(m) = &matcher {
             if !m.is_match(&name) {
@@ -333,6 +339,7 @@ pub fn inspect_npz(path: &Path, opts: &InspectOptions) -> Result<InspectReport, 
             tensor_count: matched_total,
             total_params,
             dtype_counts,
+            dtype_bytes,
             metadata: BTreeMap::new(),
             tensors,
             truncated,

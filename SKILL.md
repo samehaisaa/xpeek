@@ -10,9 +10,11 @@ Use `xpeek` instead of `Read` or `python -c` when inspecting binary ML/data file
 ## Commands
 
 - Fast metadata/schema inspect (<20 ms, header/mmap only):
-  `xpeek <file> --agent`
-- Integrity and PyTorch pickle security check (zero code execution):
-  `xpeek check <file> --agent`
+  `xpeek <file|dir> --agent`
+- Collapse repeated layers on multi-block models:
+  `xpeek <file> --group --agent`
+- Integrity and PyTorch pickle security check on a file or directory (zero code execution):
+  `xpeek check <file|dir> [-r] --agent`
 - Numeric statistics, quantiles, and NaN/Inf/zero anomaly check:
   `xpeek stats <file> --agent`
 - Safe bounded preview of rows or tensor values:
