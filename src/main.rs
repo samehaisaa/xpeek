@@ -1,13 +1,15 @@
-use clap::{Parser, Subcommand, ValueEnum};
-use std::io::{self, IsTerminal};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use xpeek::agent::{evaluate_read_hook, render_help_json, run_init, InitOptions};
 use xpeek::diff::{diff_paths, DiffOptions};
 use xpeek::formats::{
     inspect_path, inspect_stdin_bytes, read_stdin_bytes, slice_stdin_bytes, slice_tensor_or_table,
     InspectOptions,
 };
 use xpeek::git;
+use xpeek::mcp;
 use xpeek::render::{render_diff_with_opts, render_inspect_with_opts, OutputMode, RenderOptions};
 
 const EXAMPLES: &str = "\
@@ -17,6 +19,8 @@ Examples:
   xpeek stats train.parquet
   xpeek slice train.parquet id,score --head 5
   xpeek diff model.pt model.safetensors --atol 1e-4
+  xpeek init --claude
+  xpeek help --json
   git show HEAD:weights.npy | xpeek -";
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -30,6 +34,7 @@ enum ColorChoice {
 #[command(
     name = "xpeek",
     version,
+    disable_help_subcommand = true,
     about = "Inspect, profile, slice, check, and diff ML and data files in milliseconds",
     after_help = EXAMPLES
 )]
@@ -110,6 +115,38 @@ enum Commands {
         #[arg(long)]
         uninstall: bool,
     },
+    /// Install safe binary-Read redirect hook and slim SKILL.md for coding agents
+    #[allow(clippy::struct_excessive_bools)]
+    Init {
+        #[arg(long)]
+        claude: bool,
+        #[arg(long)]
+        codex: bool,
+        #[arg(long)]
+        cursor: bool,
+        #[arg(long)]
+        gemini: bool,
+        #[arg(long)]
+        antigravity: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        uninstall: bool,
+    },
+    /// Internal PreToolUse Read hook handler (exits 2 on binary ML extensions, 0 otherwise)
+    #[command(hide = true)]
+    HookRead,
+    /// Run lightweight local read-only stdio MCP server
+    Mcp,
+    /// Print CLI/format discovery schema (use with --json for machine-readable output)
+    Help {
+        /// Optional format name (parquet, arrow, safetensors, pytorch, onnx, numpy, gguf, tabular)
+        format: Option<String>,
+    },
 }
 
 fn output_mode(cli: &Cli) -> OutputMode {
@@ -183,6 +220,30 @@ fn format_slice_output(
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+
+    if matches!(cli.command, Some(Commands::HookRead)) {
+        let mut buf = String::new();
+        let _ = io::stdin()
+            .lock()
+            .take(1024 * 1024)
+            .read_to_string(&mut buf);
+        let (code, stderr_msg) = evaluate_read_hook(&buf);
+        if let Some(msg) = stderr_msg {
+            eprintln!("{msg}");
+        }
+        return ExitCode::from(code as u8);
+    }
+
+    if matches!(cli.command, Some(Commands::Mcp)) {
+        return match mcp::serve_mcp_stdio() {
+            Ok(()) => ExitCode::from(0),
+            Err(err) => {
+                eprintln!("xpeek mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let mode = output_mode(&cli);
     let ropts = RenderOptions {
         color: use_color(cli.color, mode),
@@ -283,6 +344,40 @@ fn main() -> ExitCode {
             })
         }
         Some(Commands::GitInit { uninstall }) => git::git_init(*uninstall).map(|s| (s, 0)),
+        Some(Commands::Init {
+            claude,
+            codex,
+            cursor,
+            gemini,
+            antigravity,
+            all,
+            global,
+            dry_run,
+            uninstall,
+        }) => {
+            let opts = InitOptions {
+                claude: *claude,
+                codex: *codex,
+                cursor: *cursor,
+                gemini: *gemini,
+                antigravity: *antigravity,
+                all: *all,
+                global: *global,
+                dry_run: *dry_run,
+                uninstall: *uninstall,
+                root_override: None,
+            };
+            run_init(&opts).map(|s| (s, 0))
+        }
+        Some(Commands::Help { format }) => {
+            if cli.json || format.is_some() {
+                render_help_json(format.as_deref()).map(|s| (s, 0))
+            } else {
+                let mut cmd = Cli::command();
+                Ok((cmd.render_long_help().to_string(), 0))
+            }
+        }
+        Some(Commands::HookRead) | Some(Commands::Mcp) => unreachable!(),
         None => match &cli.file {
             Some(file) => {
                 let opts = InspectOptions {

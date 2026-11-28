@@ -23,6 +23,8 @@ Use `xpeek` instead of `Read` or `python -c` when inspecting binary ML/data file
   `xpeek diff <file_a> <file_b> --agent [--atol 1e-4] [--rtol 1e-2]`
 - Filter large checkpoints by glob:
   `xpeek <file> --filter "*attn*" --limit 20 --agent`
+- Machine-readable CLI and format discovery:
+  `xpeek help --json`
 
 ## Exit codes
 

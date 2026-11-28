@@ -45,6 +45,11 @@ xpeek diff model.pt model.safetensors --atol 1e-4
 # Compact output for coding agents or scripts
 xpeek model.safetensors --agent
 xpeek model.safetensors --json
+xpeek help --json
+
+# Install safe binary-Read redirect hook + SKILL.md for Claude Code, Codex, Cursor, Gemini, or Antigravity
+xpeek init --claude
+xpeek mcp
 
 # Enable readable `git diff` on tracked binary ML files and Git LFS blobs
 xpeek git-init
