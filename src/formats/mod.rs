@@ -1,5 +1,6 @@
 pub mod gguf;
 pub mod numpy;
+pub mod onnx;
 pub mod pickle;
 pub mod pytorch;
 pub mod safetensors;
@@ -20,6 +21,7 @@ pub enum FileFormat {
     Npy,
     Npz,
     Gguf,
+    Onnx,
     PyTorchZip,
     Pickle,
     Csv,
@@ -105,12 +107,13 @@ pub fn detect_format(path: &Path) -> Result<FileFormat, String> {
         "npy" => Ok(FileFormat::Npy),
         "npz" => Ok(FileFormat::Npz),
         "gguf" => Ok(FileFormat::Gguf),
+        "onnx" => Ok(FileFormat::Onnx),
         "pt" | "pth" | "ckpt" | "pkl" | "pickle" => Ok(FileFormat::Pickle),
         "csv" => Ok(FileFormat::Csv),
         "tsv" => Ok(FileFormat::Tsv),
         "jsonl" | "ndjson" => Ok(FileFormat::Jsonl),
         _ => Err(format!(
-            "unsupported format for '{}' (supported: .safetensors, .npy, .npz, .gguf, .pt, .pth, .ckpt, .pkl, .csv, .tsv, .jsonl)",
+            "unsupported format for '{}' (supported: .safetensors, .onnx, .npy, .npz, .gguf, .pt, .pth, .ckpt, .pkl, .csv, .tsv, .jsonl)",
             path.display()
         )),
     }
@@ -157,6 +160,7 @@ pub fn inspect_path(path: &Path, opts: &InspectOptions) -> Result<InspectReport,
         FileFormat::Npy => numpy::inspect_npy(&actual_path, opts)?,
         FileFormat::Npz => numpy::inspect_npz(&actual_path, opts)?,
         FileFormat::Gguf => gguf::inspect(&actual_path, opts)?,
+        FileFormat::Onnx => onnx::inspect(&actual_path, opts)?,
         FileFormat::PyTorchZip => {
             pytorch::inspect_pytorch_zip(&actual_path, opts, opts.verify_integrity)?
         }
@@ -188,6 +192,7 @@ pub fn slice_tensor_or_table(
         FileFormat::Safetensors => safetensors::slice_tensor(&actual_path, selector, head),
         FileFormat::Npy => numpy::slice_npy(&actual_path, head),
         FileFormat::Npz => numpy::slice_npz(&actual_path, selector, head),
+        FileFormat::Onnx => onnx::slice_tensor(&actual_path, selector, head),
         FileFormat::PyTorchZip => pytorch::slice_pytorch_zip(&actual_path, selector, head),
         FileFormat::Pickle => Err(
             "tensor slicing is only supported for ZIP-serialized PyTorch checkpoints".to_string(),
@@ -229,6 +234,7 @@ pub fn load_named_tensors(
         FileFormat::Npy => numpy::load_npy_for_diff(&actual_path, max_elements),
         FileFormat::Npz => numpy::load_npz_for_diff(&actual_path, max_elements),
         FileFormat::Gguf => gguf::load_for_diff(&actual_path),
+        FileFormat::Onnx => onnx::load_for_diff(&actual_path, max_elements),
         FileFormat::PyTorchZip => pytorch::load_pytorch_zip_for_diff(&actual_path, max_elements),
         FileFormat::Pickle => pytorch::load_raw_pickle_for_diff(&actual_path),
         _ => Err(format!(

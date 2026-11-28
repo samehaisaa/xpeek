@@ -73,7 +73,7 @@ fn render_inspect_human(r: &InspectReport) -> String {
             if !metadata.is_empty() {
                 let pairs: Vec<String> = metadata
                     .iter()
-                    .take(6)
+                    .take(8)
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
                 let _ = writeln!(out, "Meta:     {}", pairs.join("  "));

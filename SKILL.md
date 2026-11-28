@@ -1,6 +1,6 @@
 ---
 name: xpeek
-description: Inspect, profile, slice, check, and diff ML and scientific binary files (.safetensors, .pt, .pth, .ckpt, .pkl, .npy, .npz, .gguf, .csv, .tsv, .jsonl) without writing ad-hoc Python scripts or loading multi-GB files into memory.
+description: Inspect, profile, slice, check, and diff ML and scientific binary files (.safetensors, .pt, .pth, .ckpt, .pkl, .onnx, .npy, .npz, .gguf, .csv, .tsv, .jsonl) without writing ad-hoc Python scripts or loading multi-GB files into memory.
 ---
 
 # xpeek
