@@ -17,6 +17,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test
+      - name: Audit C dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if cargo tree --edges normal | grep -E "(openssl-sys|libz-sys|lz4-sys|bzip2-sys|lzma-sys|hdf5-sys|blosc-src|openjpeg-sys)"; then
+            echo "Banned system C dependency detected in cargo tree"
+            exit 1
+          fi
+      - name: Smoke test binary
+        run: cargo run -- --version && cargo run -- help --json

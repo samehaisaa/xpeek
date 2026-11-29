@@ -372,7 +372,7 @@ fn format_catalog() -> Vec<Value> {
             "extensions": [".onnx"],
             "kind": "tensor_tree",
             "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
-            "notes": "Zero-dependency streaming Protobuf wire reader skipping weight payloads in O(1); op histogram, graph inputs/outputs, and external data sidecar validation."
+            "notes": "Pure-Rust streaming Protobuf wire reader skipping weight payloads in O(1); op histogram, graph inputs/outputs, and external data sidecar validation."
         }),
         json!({
             "id": "numpy",

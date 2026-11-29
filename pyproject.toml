@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "xpeek"
-dynamic = ["version"]
-description = "Fast zero-dependency CLI to inspect, profile, slice, and diff ML and scientific binary files"
+version = "0.1.0"
+description = "Inspect, check, slice and diff ML checkpoints and datasets without Python"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.8"

@@ -1,10 +1,10 @@
 [package]
 name = "xpeek"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Sameh Aissa"]
-description = "Fast zero-dependency CLI to inspect, profile, slice, and diff ML and scientific binary files"
+description = "Inspect, check, slice and diff ML checkpoints and datasets without Python"
 license = "MIT"
 repository = "https://github.com/samehaisaa/xpeek"
 readme = "README.md"

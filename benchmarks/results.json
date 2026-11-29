@@ -1,0 +1,119 @@
+{
+  "environment": {
+    "os": "Linux 6.18.58.1-microsoft-standard-WSL2 (x86_64)",
+    "cpu": "Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz",
+    "cpu_count": 8,
+    "xpeek_version": "xpeek 0.1.0",
+    "xpeek_binary_mb": 6.68,
+    "python_version": "3.12.3",
+    "packages": {
+      "torch": "2.15.0+cpu",
+      "onnx": "1.23.2",
+      "pyarrow": "26.0.1",
+      "safetensors": "0.8.0",
+      "numpy": "2.5.5"
+    }
+  },
+  "benchmarks": [
+    {
+      "id": "pytorch",
+      "label": "PyTorch .pt (256 MB)",
+      "file_mb": 256.0,
+      "python_label": "torch.load (weights_only)",
+      "xpeek": {
+        "median_ms": 2.45,
+        "min_ms": 2.25,
+        "max_ms": 2.55,
+        "peak_rss_mb": 5.2
+      },
+      "python": {
+        "median_ms": 1716.33,
+        "min_ms": 1703.96,
+        "max_ms": 1748.98,
+        "peak_rss_mb": 510.5
+      },
+      "speedup_x": 700.5,
+      "ram_ratio_x": 98.2
+    },
+    {
+      "id": "onnx",
+      "label": "ONNX .onnx (256 MB)",
+      "file_mb": 256.0,
+      "python_label": "onnx.load",
+      "xpeek": {
+        "median_ms": 1.94,
+        "min_ms": 1.86,
+        "max_ms": 3.1,
+        "peak_rss_mb": 5.0
+      },
+      "python": {
+        "median_ms": 509.75,
+        "min_ms": 470.54,
+        "max_ms": 793.76,
+        "peak_rss_mb": 559.8
+      },
+      "speedup_x": 262.8,
+      "ram_ratio_x": 112.0
+    },
+    {
+      "id": "parquet",
+      "label": "Parquet Zstd (2M rows)",
+      "file_mb": 42.2,
+      "python_label": "pyarrow.parquet.read_metadata",
+      "xpeek": {
+        "median_ms": 2.72,
+        "min_ms": 2.23,
+        "max_ms": 3.12,
+        "peak_rss_mb": 5.3
+      },
+      "python": {
+        "median_ms": 211.78,
+        "min_ms": 201.03,
+        "max_ms": 222.4,
+        "peak_rss_mb": 87.9
+      },
+      "speedup_x": 77.9,
+      "ram_ratio_x": 16.6
+    },
+    {
+      "id": "safetensors",
+      "label": "Safetensors (256 MB)",
+      "file_mb": 256.0,
+      "python_label": "safetensors.safe_open",
+      "xpeek": {
+        "median_ms": 2.47,
+        "min_ms": 2.0,
+        "max_ms": 3.05,
+        "peak_rss_mb": 5.1
+      },
+      "python": {
+        "median_ms": 150.89,
+        "min_ms": 122.4,
+        "max_ms": 172.66,
+        "peak_rss_mb": 28.7
+      },
+      "speedup_x": 61.1,
+      "ram_ratio_x": 5.6
+    },
+    {
+      "id": "npy",
+      "label": "NumPy .npy (256 MB)",
+      "file_mb": 256.0,
+      "python_label": "numpy.load (mmap_mode='r')",
+      "xpeek": {
+        "median_ms": 1.95,
+        "min_ms": 1.71,
+        "max_ms": 2.52,
+        "peak_rss_mb": 4.8
+      },
+      "python": {
+        "median_ms": 148.8,
+        "min_ms": 126.3,
+        "max_ms": 165.98,
+        "peak_rss_mb": 27.8
+      },
+      "speedup_x": 76.3,
+      "ram_ratio_x": 5.8
+    }
+  ]
+}
