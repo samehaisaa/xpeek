@@ -1,4 +1,6 @@
-use crate::formats::pickle::{analyze_pickle, PickleAnalysis, PickleArena, PickleValue};
+use crate::formats::pickle::{
+    analyze_pickle, ObjectNode, PickleAnalysis, PickleArena, PickleValue,
+};
 use crate::formats::{InspectOptions, NamedTensorData};
 use crate::ir::{Anomaly, ArtifactPayload, InspectReport, Severity, TensorInfo};
 use crate::stats::{
@@ -94,6 +96,133 @@ fn extract_u64_seq(val: &PickleValue, arena: &PickleArena) -> Option<Vec<u64>> {
     Some(out)
 }
 
+fn torch_dtype_name_to_dtype(raw: &str) -> Option<&'static str> {
+    let clean = raw.strip_prefix("torch.").unwrap_or(raw);
+    match clean {
+        "float32" | "float" | "f32" => Some("f32"),
+        "float64" | "double" | "f64" => Some("f64"),
+        "float16" | "half" | "f16" => Some("f16"),
+        "bfloat16" | "bf16" => Some("bf16"),
+        "int64" | "long" | "i64" => Some("i64"),
+        "int32" | "int" | "i32" => Some("i32"),
+        "int16" | "short" | "i16" => Some("i16"),
+        "int8" | "i8" => Some("i8"),
+        "uint8" | "u8" => Some("u8"),
+        "uint16" | "u16" => Some("u16"),
+        "uint32" | "u32" => Some("u32"),
+        "uint64" | "u64" => Some("u64"),
+        "bool" => Some("bool"),
+        "float8_e4m3fn" | "f8_e4m3" => Some("f8_e4m3"),
+        "float8_e5m2" | "f8_e5m2" => Some("f8_e5m2"),
+        "complex64" | "cfloat" | "c64" => Some("c64"),
+        "complex128" | "cdouble" | "c128" => Some("c128"),
+        "quint8" | "qu8" => Some("qu8"),
+        "qint8" | "qi8" => Some("qi8"),
+        "qint32" | "qi32" => Some("qi32"),
+        _ => None,
+    }
+}
+
+fn extract_dtype_from_value(val: &PickleValue, arena: &PickleArena) -> Option<&'static str> {
+    match val {
+        PickleValue::Global { module, name } if module == "torch" => {
+            torch_dtype_name_to_dtype(name)
+        }
+        PickleValue::Str(s) => torch_dtype_name_to_dtype(s),
+        PickleValue::Object(id) => {
+            let obj = &arena.objects[*id];
+            if obj.module == "torch" && obj.name == "dtype" {
+                return obj
+                    .args
+                    .first()
+                    .and_then(|arg| extract_dtype_from_value(arg, arena));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_dtype_from_dict(dict_id: usize, arena: &PickleArena) -> Option<&'static str> {
+    for (k, v) in &arena.dicts[dict_id] {
+        if let PickleValue::Str(key) = k {
+            if matches!(key.as_str(), "dtype" | "_dtype") {
+                if let Some(dt) = extract_dtype_from_value(v, arena) {
+                    return Some(dt);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_typed_storage_dtype(obj: &ObjectNode, arena: &PickleArena) -> Option<&'static str> {
+    for arg in &obj.args {
+        if let Some(dt) = extract_dtype_from_value(arg, arena) {
+            return Some(dt);
+        }
+    }
+    if let Some(state) = &obj.state {
+        match state {
+            PickleValue::Dict(id) => {
+                if let Some(dt) = extract_dtype_from_dict(*id, arena) {
+                    return Some(dt);
+                }
+            }
+            PickleValue::Tuple(items) => {
+                for item in items {
+                    if let PickleValue::Dict(id) = item {
+                        if let Some(dt) = extract_dtype_from_dict(*id, arena) {
+                            return Some(dt);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_storage_from_dict(
+    dict_id: usize,
+    arena: &PickleArena,
+) -> Option<(String, Option<String>)> {
+    for (k, v) in &arena.dicts[dict_id] {
+        if let PickleValue::Str(key) = k {
+            if matches!(
+                key.as_str(),
+                "wrap_storage" | "_untyped_storage" | "storage"
+            ) {
+                if let Some(info) = extract_storage_info(v, arena) {
+                    return Some(info);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_storage_from_state(
+    state: &PickleValue,
+    arena: &PickleArena,
+) -> Option<(String, Option<String>)> {
+    match state {
+        PickleValue::Dict(id) => extract_storage_from_dict(*id, arena),
+        PickleValue::Tuple(items) => {
+            for item in items {
+                if let PickleValue::Dict(id) = item {
+                    if let Some(info) = extract_storage_from_dict(*id, arena) {
+                        return Some(info);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn extract_storage_info(
     val: &PickleValue,
     arena: &PickleArena,
@@ -119,9 +248,22 @@ fn extract_storage_info(
         PickleValue::Object(id) => {
             let obj = &arena.objects[*id];
             if obj.name == "TypedStorage" || obj.name == "_TypedStorage" {
-                if let Some(arg0) = obj.args.first() {
-                    return extract_storage_info(arg0, arena);
-                }
+                let explicit_dtype = extract_typed_storage_dtype(obj, arena);
+                let inner = obj
+                    .args
+                    .first()
+                    .and_then(|arg0| extract_storage_info(arg0, arena))
+                    .or_else(|| {
+                        obj.state
+                            .as_ref()
+                            .and_then(|st| extract_storage_from_state(st, arena))
+                    });
+                return match (inner, explicit_dtype) {
+                    (Some((_, key)), Some(dt)) => Some((dt.to_string(), key)),
+                    (Some(pair), None) => Some(pair),
+                    (None, Some(dt)) => Some((dt.to_string(), None)),
+                    (None, None) => None,
+                };
             }
             None
         }
@@ -321,6 +463,18 @@ pub fn find_zip_data_pkl(archive: &mut ZipArchive<File>) -> Option<(String, Stri
     None
 }
 
+fn read_zip_big_endian(archive: &mut ZipArchive<File>, zip_prefix: &str) -> bool {
+    let entry_name = format!("{zip_prefix}byteorder");
+    let Ok(entry) = archive.by_name(&entry_name) else {
+        return false;
+    };
+    let mut buf = String::new();
+    if entry.take(32).read_to_string(&mut buf).is_ok() {
+        return buf.trim().eq_ignore_ascii_case("big");
+    }
+    false
+}
+
 fn read_zip_tensor_bytes(
     archive: &mut ZipArchive<File>,
     zip_prefix: &str,
@@ -402,9 +556,13 @@ pub fn inspect_pytorch_zip(
             .map_err(|e| format!("failed to read {pkl_name}: {e}"))?;
     }
 
+    let big_endian = read_zip_big_endian(&mut archive, &zip_prefix);
     let analysis = analyze_pickle(&pkl_bytes)?;
     let (all_tensors, mut metadata) = collect_tensors(&analysis);
     metadata.insert("pickle_protocol".to_string(), analysis.protocol.to_string());
+    if big_endian {
+        metadata.insert("byteorder".to_string(), "big".to_string());
+    }
 
     let matcher = match &opts.filter {
         Some(pat) => Some(
@@ -481,7 +639,7 @@ pub fn inspect_pytorch_zip(
         let stats = if opts.with_stats {
             read_zip_tensor_bytes(&mut archive, &zip_prefix, &t, opts.max_elements).and_then(
                 |raw| {
-                    let s = stats_from_raw_bytes(&raw, &t.dtype, false, opts.max_elements);
+                    let s = stats_from_raw_bytes(&raw, &t.dtype, big_endian, opts.max_elements);
                     if let Some(ref st) = s {
                         detect_numeric_anomalies(&t.name, st, &mut anomalies);
                     }
@@ -635,6 +793,7 @@ pub fn slice_pytorch_zip(
         .read_to_end(&mut pkl_bytes)
         .map_err(|e| format!("read error: {e}"))?;
 
+    let big_endian = read_zip_big_endian(&mut archive, &zip_prefix);
     let analysis = analyze_pickle(&pkl_bytes)?;
     let (tensors, _) = collect_tensors(&analysis);
     let target = match selector {
@@ -652,7 +811,7 @@ pub fn slice_pytorch_zip(
             target.name
         )
     })?;
-    let vals = decode_values_from_raw_bytes(&raw, &target.dtype, false, head)
+    let vals = decode_values_from_raw_bytes(&raw, &target.dtype, big_endian, head)
         .ok_or_else(|| format!("unsupported dtype '{}' for slicing", target.dtype))?;
     let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
     Ok(format!(
@@ -682,12 +841,13 @@ pub fn load_pytorch_zip_for_diff(
         .read_to_end(&mut pkl_bytes)
         .map_err(|e| format!("read error: {e}"))?;
 
+    let big_endian = read_zip_big_endian(&mut archive, &zip_prefix);
     let analysis = analyze_pickle(&pkl_bytes)?;
     let (tensors, _) = collect_tensors(&analysis);
     let mut out = Vec::with_capacity(tensors.len());
     for t in tensors {
         let values = read_zip_tensor_bytes(&mut archive, &zip_prefix, &t, max_elements)
-            .and_then(|raw| decode_values_from_raw_bytes(&raw, &t.dtype, false, max_elements));
+            .and_then(|raw| decode_values_from_raw_bytes(&raw, &t.dtype, big_endian, max_elements));
         out.push(NamedTensorData {
             name: t.name,
             shape: t.shape,

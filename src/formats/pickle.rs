@@ -1,6 +1,8 @@
 use crate::ir::{SecurityStatus, SecurityVerdict};
 use std::collections::{BTreeSet, HashMap};
+use std::io::{Cursor, Read};
 use std::rc::Rc;
+use zip::ZipArchive;
 
 const MAX_OPS: usize = 2_000_000;
 const MAX_STACK: usize = 200_000;
@@ -167,6 +169,13 @@ fn classify_global(module: &str, name: &str) -> GlobalRisk {
         "runpy",
         "importlib",
         "imp",
+        "pydoc",
+        "pkgutil",
+        "pipes",
+        "sqlite3",
+        "trace",
+        "cgitb",
+        "wsgiref",
         "code",
         "codeop",
         "marshal",
@@ -204,6 +213,17 @@ fn classify_global(module: &str, name: &str) -> GlobalRisk {
 
     let top_mod = module.split('.').next().unwrap_or(module);
     if DANGER_MODULES.contains(&top_mod) {
+        return GlobalRisk::Danger;
+    }
+
+    if module == "logging.config" || module.starts_with("logging.config.") {
+        return GlobalRisk::Danger;
+    }
+
+    if (module == "uuid" && matches!(name, "_get_command_stdout" | "_popen"))
+        || ((module == "codecs" || module == "_codecs") && name == "open")
+        || ((module == "io" || module == "_io") && matches!(name, "open" | "FileIO"))
+    {
         return GlobalRisk::Danger;
     }
 
@@ -274,7 +294,40 @@ fn classify_global(module: &str, name: &str) -> GlobalRisk {
         && (name.ends_with("Storage")
             || matches!(
                 name,
-                "Size" | "dtype" | "device" | "memory_format" | "layout" | "qscheme"
+                "Size"
+                    | "dtype"
+                    | "device"
+                    | "memory_format"
+                    | "layout"
+                    | "qscheme"
+                    | "float32"
+                    | "float"
+                    | "float64"
+                    | "double"
+                    | "float16"
+                    | "half"
+                    | "bfloat16"
+                    | "int64"
+                    | "long"
+                    | "int32"
+                    | "int"
+                    | "int16"
+                    | "short"
+                    | "int8"
+                    | "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "bool"
+                    | "float8_e4m3fn"
+                    | "float8_e5m2"
+                    | "complex64"
+                    | "cfloat"
+                    | "complex128"
+                    | "cdouble"
+                    | "quint8"
+                    | "qint8"
+                    | "qint32"
             ))
     {
         return GlobalRisk::Safe;
@@ -986,6 +1039,7 @@ fn run_single_stream(
                 let kwargs = pop_val(&mut stack)?;
                 let args_val = pop_val(&mut stack)?;
                 let cls = pop_val(&mut stack)?;
+                audit_build_state(&kwargs, arena, audit, prefix, "NEWOBJ_EX");
                 let args = match args_val {
                     PickleValue::Tuple(v) => v,
                     other => vec![other],
@@ -1008,7 +1062,7 @@ fn run_single_stream(
             // BUILD ('b')
             b'b' => {
                 let state = pop_val(&mut stack)?;
-                audit_build_state(&state, arena, audit, prefix);
+                audit_build_state(&state, arena, audit, prefix, "BUILD");
                 if let PickleValue::Object(id) = peek_val_mut(&mut stack)? {
                     arena.objects[*id].state = Some(state);
                 }
@@ -1168,23 +1222,35 @@ fn apply_call(
                 .danger
                 .insert(format!("{nested_prefix}nested pickle depth limit exceeded"));
         } else if let Some(PickleValue::Bytes(raw)) = args.first() {
-            let mut nested_reader = Reader::new(raw);
-            let mut nested_proto = 0u8;
-            if let Err(e) = run_single_stream(
-                &mut nested_reader,
-                arena,
-                audit,
-                &nested_prefix,
-                depth + 1,
-                &mut nested_proto,
-                total_ops,
-            ) {
-                audit.warn.insert(format!(
-                    "{nested_prefix}could not parse embedded pickle payload ({e})"
-                ));
-            }
-            if nested_proto > *max_protocol {
-                *max_protocol = nested_proto;
+            if raw.starts_with(b"PK\x03\x04") {
+                audit_nested_zip_payload(
+                    raw,
+                    arena,
+                    audit,
+                    &nested_prefix,
+                    depth + 1,
+                    max_protocol,
+                    total_ops,
+                );
+            } else {
+                let mut nested_reader = Reader::new(raw);
+                let mut nested_proto = 0u8;
+                if let Err(e) = run_single_stream(
+                    &mut nested_reader,
+                    arena,
+                    audit,
+                    &nested_prefix,
+                    depth + 1,
+                    &mut nested_proto,
+                    total_ops,
+                ) {
+                    audit.warn.insert(format!(
+                        "{nested_prefix}could not parse embedded pickle payload ({e})"
+                    ));
+                }
+                if nested_proto > *max_protocol {
+                    *max_protocol = nested_proto;
+                }
             }
         } else {
             audit.danger.insert(format!(
@@ -1197,20 +1263,142 @@ fn apply_call(
     PickleValue::Object(id)
 }
 
-fn audit_build_state(state: &PickleValue, arena: &PickleArena, audit: &mut AuditLog, prefix: &str) {
+#[allow(clippy::too_many_arguments)]
+fn audit_nested_zip_payload(
+    raw: &[u8],
+    arena: &mut PickleArena,
+    audit: &mut AuditLog,
+    nested_prefix: &str,
+    depth: usize,
+    max_protocol: &mut u8,
+    total_ops: &mut usize,
+) {
+    let mut archive = match ZipArchive::new(Cursor::new(raw)) {
+        Ok(a) => a,
+        Err(e) => {
+            audit.danger.insert(format!(
+                "{nested_prefix}invalid or opaque nested ZIP archive ({e})"
+            ));
+            return;
+        }
+    };
+
+    let mut pkl_count = 0usize;
+    let total_entries = archive.len();
+    for i in 0..total_entries {
+        if i >= 256 {
+            audit.danger.insert(format!(
+                "{nested_prefix}nested ZIP archive exceeds entry safety limit"
+            ));
+            break;
+        }
+        let entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(e) => {
+                audit.danger.insert(format!(
+                    "{nested_prefix}unreadable entry in nested ZIP archive ({e})"
+                ));
+                continue;
+            }
+        };
+        let entry_name = entry.name().to_string();
+        if !entry_name.to_ascii_lowercase().ends_with(".pkl") {
+            continue;
+        }
+        pkl_count += 1;
+        if entry.size() > MAX_ALLOC_BYTES as u64 {
+            audit.danger.insert(format!(
+                "{nested_prefix}nested ZIP pickle '{entry_name}' exceeds safety cap"
+            ));
+            continue;
+        }
+        let mut buf = Vec::new();
+        if let Err(e) = entry
+            .take((MAX_ALLOC_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+        {
+            audit.danger.insert(format!(
+                "{nested_prefix}failed to read nested ZIP pickle '{entry_name}' ({e})"
+            ));
+            continue;
+        }
+        if buf.len() > MAX_ALLOC_BYTES {
+            audit.danger.insert(format!(
+                "{nested_prefix}nested ZIP pickle '{entry_name}' exceeds safety cap"
+            ));
+            continue;
+        }
+
+        let entry_prefix = format!("{nested_prefix}[zip:{entry_name}] ");
+        let mut nr = Reader::new(&buf);
+        let mut parsed_any = false;
+        while nr.remaining() > 0 {
+            let start_pos = nr.pos;
+            let mut np = 0u8;
+            match run_single_stream(
+                &mut nr,
+                arena,
+                audit,
+                &entry_prefix,
+                depth,
+                &mut np,
+                total_ops,
+            ) {
+                Ok(_) => {
+                    parsed_any = true;
+                    if np > *max_protocol {
+                        *max_protocol = np;
+                    }
+                }
+                Err(e) => {
+                    if !parsed_any || nr.pos == start_pos {
+                        audit.danger.insert(format!(
+                            "{entry_prefix}could not parse embedded archive pickle ({e})"
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        if !parsed_any {
+            audit.danger.insert(format!(
+                "{entry_prefix}empty pickle stream inside nested ZIP"
+            ));
+        }
+    }
+
+    if pkl_count == 0 {
+        audit.danger.insert(format!(
+            "{nested_prefix}opaque nested ZIP archive contains no .pkl stream"
+        ));
+    }
+}
+
+fn audit_build_state(
+    state: &PickleValue,
+    arena: &PickleArena,
+    audit: &mut AuditLog,
+    prefix: &str,
+    op_name: &str,
+) {
     let check_dict = |dict_id: usize, audit: &mut AuditLog| {
         for (k, v) in &arena.dicts[dict_id] {
             if let PickleValue::Str(key) = k {
                 if matches!(
                     key.as_str(),
-                    "__reduce__" | "__reduce_ex__" | "__setstate__" | "__getattr__"
+                    "__reduce__"
+                        | "__reduce_ex__"
+                        | "__setstate__"
+                        | "__getattr__"
+                        | "__getattribute__"
+                        | "__del__"
                 ) {
                     let detail = match v {
                         PickleValue::Global { module, name } => format!("{module}.{name}"),
                         _ => "callable".to_string(),
                     };
                     audit.danger.insert(format!(
-                        "{prefix}BUILD overrides dunder attribute {key} ({detail})"
+                        "{prefix}{op_name} overrides dunder attribute {key} ({detail})"
                     ));
                 }
             }
