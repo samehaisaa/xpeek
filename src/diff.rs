@@ -12,6 +12,7 @@ pub struct DiffOptions {
     pub rtol: Option<f64>,
     pub max_elements: usize,
     pub limit: usize,
+    pub offline: bool,
 }
 
 impl Default for DiffOptions {
@@ -21,41 +22,46 @@ impl Default for DiffOptions {
             rtol: None,
             max_elements: 250_000,
             limit: 40,
+            offline: false,
         }
     }
 }
 
+fn is_table_format(fmt: FileFormat) -> bool {
+    matches!(
+        fmt,
+        FileFormat::Parquet
+            | FileFormat::ArrowIpc
+            | FileFormat::Csv
+            | FileFormat::Tsv
+            | FileFormat::Jsonl
+    )
+}
+
 pub fn diff_paths(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<DiffReport, String> {
     let start = Instant::now();
-    let fmt_a = detect_format(path_a)?;
-    let fmt_b = detect_format(path_b)?;
+    let raw_a = path_a.to_string_lossy();
+    let raw_b = path_b.to_string_lossy();
+    let remote_a = crate::remote::is_remote_str(&raw_a);
+    let remote_b = crate::remote::is_remote_str(&raw_b);
 
-    let is_table_a = matches!(
-        fmt_a,
-        FileFormat::Parquet
-            | FileFormat::ArrowIpc
-            | FileFormat::Csv
-            | FileFormat::Tsv
-            | FileFormat::Jsonl
-    );
-    let is_table_b = matches!(
-        fmt_b,
-        FileFormat::Parquet
-            | FileFormat::ArrowIpc
-            | FileFormat::Csv
-            | FileFormat::Tsv
-            | FileFormat::Jsonl
-    );
+    let is_table_a = if remote_a {
+        crate::remote::is_remote_parquet(&raw_a)
+    } else {
+        is_table_format(detect_format(path_a)?)
+    };
+    let is_table_b = if remote_b {
+        crate::remote::is_remote_parquet(&raw_b)
+    } else {
+        is_table_format(detect_format(path_b)?)
+    };
 
     let mut report = if is_table_a && is_table_b {
-        diff_tables(path_a, path_b, opts)?
+        diff_tables(path_a, path_b, opts, remote_a || remote_b)?
     } else if !is_table_a && !is_table_b {
         diff_tensors(path_a, path_b, opts)?
     } else {
-        return Err(format!(
-            "cannot diff table ({:?}) against tensor artifact ({:?})",
-            fmt_a, fmt_b
-        ));
+        return Err("cannot diff table artifact against tensor artifact".to_string());
     };
 
     report.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -63,8 +69,23 @@ pub fn diff_paths(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Di
 }
 
 fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<DiffReport, String> {
-    let (fmt_a, list_a) = load_named_tensors(path_a, opts.max_elements)?;
-    let (fmt_b, list_b) = load_named_tensors(path_b, opts.max_elements)?;
+    let mut notes = Vec::new();
+    let raw_a = path_a.to_string_lossy();
+    let raw_b = path_b.to_string_lossy();
+    let (fmt_a, list_a) = if crate::remote::is_remote_str(&raw_a) {
+        let (f, t, n) = crate::remote::load_remote_named_tensors(&raw_a, opts.offline)?;
+        notes.push(format!("side A: {n}"));
+        (f, t)
+    } else {
+        load_named_tensors(path_a, opts.max_elements)?
+    };
+    let (fmt_b, list_b) = if crate::remote::is_remote_str(&raw_b) {
+        let (f, t, n) = crate::remote::load_remote_named_tensors(&raw_b, opts.offline)?;
+        notes.push(format!("side B: {n}"));
+        (f, t)
+    } else {
+        load_named_tensors(path_b, opts.max_elements)?
+    };
 
     let map_a: BTreeMap<String, NamedTensorData> =
         list_a.into_iter().map(|t| (t.name.clone(), t)).collect();
@@ -158,25 +179,52 @@ fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Diff
         added,
         removed,
         entries,
-        notes: Vec::new(),
+        notes,
     })
 }
 
-fn diff_tables(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<DiffReport, String> {
+fn diff_tables(
+    path_a: &Path,
+    path_b: &Path,
+    opts: &DiffOptions,
+    any_remote: bool,
+) -> Result<DiffReport, String> {
     let iopts = InspectOptions {
-        with_stats: true,
+        with_stats: !any_remote,
         limit: 0,
+        offline: opts.offline,
         ..Default::default()
     };
     let ra = inspect_path(path_a, &iopts)?;
     let rb = inspect_path(path_b, &iopts)?;
 
+    let mut notes = Vec::new();
     let (rows_a, cols_a) = match ra.payload {
-        ArtifactPayload::Table { rows, columns, .. } => (rows, columns),
+        ArtifactPayload::Table {
+            rows,
+            columns,
+            metadata,
+            ..
+        } => {
+            if let Some(rf) = metadata.get("remote_fetched") {
+                notes.push(format!("side A fetched {rf}"));
+            }
+            (rows, columns)
+        }
         _ => return Err("expected table report".to_string()),
     };
     let (rows_b, cols_b) = match rb.payload {
-        ArtifactPayload::Table { rows, columns, .. } => (rows, columns),
+        ArtifactPayload::Table {
+            rows,
+            columns,
+            metadata,
+            ..
+        } => {
+            if let Some(rf) = metadata.get("remote_fetched") {
+                notes.push(format!("side B fetched {rf}"));
+            }
+            (rows, columns)
+        }
         _ => return Err("expected table report".to_string()),
     };
 
@@ -190,7 +238,6 @@ fn diff_tables(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<DiffR
     let mut identical_schema = added.is_empty() && removed.is_empty();
     let mut passed = identical_schema;
     let mut entries = Vec::new();
-    let mut notes = Vec::new();
     if rows_a != rows_b {
         notes.push(format!("row count changed: {rows_a} -> {rows_b}"));
     }

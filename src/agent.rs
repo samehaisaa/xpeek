@@ -386,7 +386,7 @@ fn format_catalog() -> Vec<Value> {
             "extensions": [".gguf"],
             "kind": "tensor_tree",
             "capabilities": ["inspect", "diff", "textconv"],
-            "notes": "GGUF v1/v2/v3 mmap metadata and tensor header parser with quantized block-size accounting."
+            "notes": "GGUF v1/v2/v3 header parser with quantized block-size accounting, weights + FP16 KV-cache VRAM estimates (4K/8K/32K), and remote HTTP Range peeking."
         }),
         json!({
             "id": "tabular",
@@ -444,16 +444,22 @@ pub fn render_help_json(format_filter: Option<&str>) -> Result<String, String> {
             "--json",
             "--group (-g)",
             "--recursive (-r)",
+            "--offline",
             "--filter <glob>",
             "--limit <N>",
             "--color <auto|always|never>"
         ],
+        "remote_uris": {
+            "schemes": ["hf://", "https://", "http://"],
+            "supported_formats": [".safetensors", ".safetensors.index.json", ".gguf", ".pt/.pth/.ckpt/.bin/.pkl", ".parquet", ".npy"],
+            "notes": "Uses bounded HTTP Range requests without downloading full checkpoints. Local paths stay offline and --offline blocks remote URLs."
+        },
         "commands": [
-            {"name": "inspect", "usage": "xpeek [inspect] <file|dir|->", "summary": "Header/mmap metadata inspection (<20 ms)"},
+            {"name": "inspect", "usage": "xpeek [inspect] <file|dir|hf://...|https://...|->", "summary": "Header/mmap or remote HTTP Range metadata inspection"},
             {"name": "stats", "usage": "xpeek stats <file|dir|->", "summary": "Numeric statistics, quantiles, sparklines, and anomaly detection"},
-            {"name": "slice", "usage": "xpeek slice <file|-> [selector] [--head N]", "summary": "Bounded preview of rows or tensor elements"},
-            {"name": "diff", "usage": "xpeek diff <a> <b> [--atol N] [--rtol N]", "summary": "Schema, shape, dtype, and numerical drift comparison"},
-            {"name": "check", "usage": "xpeek check <file|dir|-> [-r]", "summary": "Integrity, PyTorch pickle security audit, and anomaly check"},
+            {"name": "slice", "usage": "xpeek slice <file|hf://...|https://...|-> [selector] [--head N]", "summary": "Bounded preview of rows or tensor elements"},
+            {"name": "diff", "usage": "xpeek diff <a> <b> [--atol N] [--rtol N]", "summary": "Schema, shape, dtype, and numerical drift comparison (local or remote)"},
+            {"name": "check", "usage": "xpeek check <file|dir|hf://...|https://...|-> [-r]", "summary": "Integrity, non-executing PyTorch pickle security audit, and anomaly check"},
             {"name": "textconv", "usage": "xpeek textconv <file>", "summary": "Deterministic canonical output for git diff drivers (LFS-aware)"},
             {"name": "git-init", "usage": "xpeek git-init [--uninstall]", "summary": "Configure git diff textconv driver in .git/info/attributes"},
             {"name": "init", "usage": "xpeek init [--claude|--codex|--cursor|--gemini|--antigravity|--all] [--global] [--dry-run] [--uninstall]", "summary": "Install safe Read redirect hook and slim SKILL.md for coding agents"},

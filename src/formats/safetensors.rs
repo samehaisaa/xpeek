@@ -10,12 +10,12 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
 
-struct RawTensorMeta {
-    name: String,
-    dtype: String,
-    shape: Vec<u64>,
-    start: usize,
-    end: usize,
+pub(crate) struct RawTensorMeta {
+    pub(crate) name: String,
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<u64>,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 fn norm_dtype(st: &str) -> String {
@@ -40,13 +40,13 @@ fn norm_dtype(st: &str) -> String {
     .to_string()
 }
 
-struct ParsedHeader {
-    data_offset: usize,
-    metadata: BTreeMap<String, String>,
-    tensors: Vec<RawTensorMeta>,
+pub(crate) struct ParsedHeader {
+    pub(crate) data_offset: usize,
+    pub(crate) metadata: BTreeMap<String, String>,
+    pub(crate) tensors: Vec<RawTensorMeta>,
 }
 
-fn parse_header(mmap: &[u8]) -> Result<ParsedHeader, String> {
+pub(crate) fn parse_header(mmap: &[u8]) -> Result<ParsedHeader, String> {
     if mmap.len() < 8 {
         return Err("invalid safetensors file: smaller than 8-byte header length".to_string());
     }
@@ -261,11 +261,133 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     })
 }
 
-pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+pub(crate) fn build_report_from_header(
+    display_path: &str,
+    size_bytes: u64,
+    parsed: ParsedHeader,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let ParsedHeader {
+        data_offset,
+        metadata,
+        tensors: raw_tensors,
+    } = parsed;
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
+    let mut total_params = 0u64;
+    let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut matched = Vec::new();
+    let mut anomalies: Vec<Anomaly> = Vec::new();
+
+    for t in raw_tensors {
+        let numel = t
+            .shape
+            .iter()
+            .copied()
+            .fold(1u64, |acc, d| acc.saturating_mul(d));
+        let t_bytes = t.end.saturating_sub(t.start) as u64;
+        total_params = total_params.saturating_add(numel);
+        *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t_bytes;
+        if let Some(m) = &matcher {
+            if !m.is_match(&t.name) {
+                continue;
+            }
+        }
+        matched.push((t, numel));
+    }
+
+    let total_matched = matched.len();
+    let show_count = if opts.limit == 0 {
+        total_matched
+    } else {
+        total_matched.min(opts.limit)
+    };
+    let truncated = total_matched.saturating_sub(show_count);
+
+    let mut tensors = Vec::with_capacity(show_count);
+    for (t, numel) in matched.into_iter().take(show_count) {
+        let nbytes = t.end.saturating_sub(t.start) as u64;
+        if opts.verify_integrity && size_bytes > 0 {
+            let bounds_ok = t.start <= t.end
+                && (data_offset as u64)
+                    .checked_add(t.end as u64)
+                    .map(|end| end <= size_bytes)
+                    .unwrap_or(false);
+            if !bounds_ok {
+                anomalies.push(Anomaly {
+                    severity: Severity::Error,
+                    code: "bad_offsets".to_string(),
+                    target: t.name.clone(),
+                    message: format!(
+                        "data_offsets [{}, {}] out of bounds for {}-byte file",
+                        t.start, t.end, size_bytes
+                    ),
+                });
+            } else if let Some(elem_size) = dtype_byte_size(&t.dtype) {
+                let expected = numel.saturating_mul(elem_size as u64);
+                if nbytes != expected {
+                    anomalies.push(Anomaly {
+                        severity: Severity::Error,
+                        code: "size_mismatch".to_string(),
+                        target: t.name.clone(),
+                        message: format!("expected {expected} bytes for shape/dtype, got {nbytes}"),
+                    });
+                }
+            }
+        }
+        tensors.push(TensorInfo {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            nbytes,
+            numel,
+            compression: None,
+            stats: None,
+        });
+    }
+
+    let first_name = tensors
+        .first()
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "<tensor>".to_string());
+    let hints = vec![format!("xpeek slice {display_path} \"{first_name}\"")];
+
+    Ok(InspectReport {
+        path: display_path.to_string(),
+        format: "safetensors".to_string(),
+        size_bytes,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::TensorTree {
+            tensor_count: total_matched,
+            total_params,
+            dtype_counts,
+            dtype_bytes,
+            metadata,
+            tensors,
+            truncated,
+        },
+        anomalies,
+        next_hints: hints,
+    })
+}
+
+pub fn inspect_index_str(
+    raw: &str,
+    display_path: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
     let size_bytes = raw.len() as u64;
-    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid index JSON: {e}"))?;
+    let val: Value = serde_json::from_str(raw).map_err(|e| format!("invalid index JSON: {e}"))?;
     let weight_map = val
         .get("weight_map")
         .and_then(|x| x.as_object())
@@ -322,7 +444,7 @@ pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport
         .collect();
 
     Ok(InspectReport {
-        path: path.display().to_string(),
+        path: display_path.to_string(),
         format: "safetensors-index".to_string(),
         size_bytes,
         elapsed_ms: 0.0,
@@ -339,6 +461,12 @@ pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport
         anomalies: Vec::new(),
         next_hints: Vec::new(),
     })
+}
+
+pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    inspect_index_str(&raw, &path.display().to_string(), opts)
 }
 
 pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<String, String> {

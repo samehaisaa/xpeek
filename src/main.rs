@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use xpeek::agent::{evaluate_read_hook, render_help_json, run_init, InitOptions};
 use xpeek::diff::{diff_paths, DiffOptions};
 use xpeek::formats::{
-    inspect_path, inspect_stdin_bytes, read_stdin_bytes, slice_stdin_bytes, slice_tensor_or_table,
-    InspectOptions,
+    inspect_path, inspect_stdin_bytes, read_stdin_bytes, slice_stdin_bytes,
+    slice_tensor_or_table_with_opts, InspectOptions,
 };
 use xpeek::git;
 use xpeek::mcp;
@@ -15,7 +15,9 @@ use xpeek::render::{render_diff_with_opts, render_inspect_with_opts, OutputMode,
 const EXAMPLES: &str = "\
 Examples:
   xpeek model.safetensors --group
+  xpeek hf://Qwen/Qwen2.5-72B-Instruct --group
   xpeek check ./checkpoints/ -r
+  xpeek check hf://org/repo/pytorch_model.bin
   xpeek stats train.parquet
   xpeek slice train.parquet id,score --head 5
   xpeek diff model.pt model.safetensors --atol 1e-4
@@ -39,7 +41,7 @@ enum ColorChoice {
     after_help = EXAMPLES
 )]
 struct Cli {
-    /// File, directory, or '-' for stdin (shorthand for `xpeek inspect <TARGET>`)
+    /// File, directory, remote URL (hf://, https://), or '-' for stdin
     file: Option<PathBuf>,
 
     /// Compact token-budgeted output for coding agents
@@ -61,6 +63,10 @@ struct Cli {
     /// Scan subdirectories recursively when inspecting or checking a directory
     #[arg(short = 'r', long, global = true)]
     recursive: bool,
+
+    /// Disable all remote HTTP/HF range requests (strictly local offline mode)
+    #[arg(long, global = true)]
+    offline: bool,
 
     /// Colorize terminal output
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
@@ -258,6 +264,7 @@ fn main() -> ExitCode {
                 filter: cli.filter.clone(),
                 limit: if cli.group { 0 } else { cli.limit },
                 recursive: cli.recursive,
+                offline: cli.offline,
                 ..Default::default()
             };
             run_inspect_target(file, &opts).map(|r| {
@@ -272,6 +279,7 @@ fn main() -> ExitCode {
                 limit: cli.limit,
                 max_elements: *max_elements,
                 recursive: cli.recursive,
+                offline: cli.offline,
                 ..Default::default()
             };
             run_inspect_target(file, &opts).map(|r| {
@@ -288,7 +296,7 @@ fn main() -> ExitCode {
                 read_stdin_bytes(io::stdin().lock())
                     .and_then(|bytes| slice_stdin_bytes(&bytes, selector.as_deref(), *head))
             } else {
-                slice_tensor_or_table(file, selector.as_deref(), *head)
+                slice_tensor_or_table_with_opts(file, selector.as_deref(), *head, cli.offline)
             };
             sliced.map(|raw| {
                 (
@@ -309,6 +317,7 @@ fn main() -> ExitCode {
                 rtol: *rtol,
                 max_elements: *max_elements,
                 limit: cli.limit,
+                offline: cli.offline,
             };
             diff_paths(file_a, file_b, &opts).map(|r| {
                 let code = if r.passed { 0 } else { 1 };
@@ -323,6 +332,7 @@ fn main() -> ExitCode {
                 limit: 0,
                 max_elements: *max_elements,
                 recursive: cli.recursive,
+                offline: cli.offline,
                 ..Default::default()
             };
             run_inspect_target(file, &opts).map(|r| {
@@ -334,6 +344,7 @@ fn main() -> ExitCode {
             let opts = InspectOptions {
                 with_stats: false,
                 limit: 0,
+                offline: cli.offline,
                 ..Default::default()
             };
             inspect_path(file, &opts).map(|r| {
@@ -385,6 +396,7 @@ fn main() -> ExitCode {
                     filter: cli.filter.clone(),
                     limit: if cli.group { 0 } else { cli.limit },
                     recursive: cli.recursive,
+                    offline: cli.offline,
                     ..Default::default()
                 };
                 run_inspect_target(file, &opts).map(|r| {
@@ -393,7 +405,8 @@ fn main() -> ExitCode {
                 })
             }
             None => Err(
-                "provide a file path, directory, or '-' for stdin (run `xpeek --help`)".to_string(),
+                "provide a file path, directory, remote URL (hf://, https://), or '-' for stdin (run `xpeek --help`)"
+                    .to_string(),
             ),
         },
     };

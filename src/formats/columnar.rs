@@ -444,6 +444,112 @@ fn format_batch_rows(batches: &[RecordBatch], head: usize) -> Result<String, Str
     Ok(lines.join("\n"))
 }
 
+pub fn inspect_parquet_footer_bytes(
+    footer_thrift_bytes: &[u8],
+    display_path: &str,
+    size_bytes: u64,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let meta = parquet::file::metadata::ParquetMetaDataReader::decode_metadata(footer_thrift_bytes)
+        .map_err(|e| format!("invalid parquet footer in '{display_path}': {e}"))?;
+    let file_meta = meta.file_metadata();
+    let total_rows = file_meta.num_rows().max(0) as u64;
+    let num_rgs = meta.num_row_groups();
+
+    let schema = parquet_to_arrow_schema(file_meta.schema_descr(), file_meta.key_value_metadata())
+        .map_err(|e| format!("failed to convert parquet schema: {e}"))?;
+
+    let mut codecs: BTreeSet<String> = BTreeSet::new();
+    let mut total_uncompressed = 0u64;
+    let mut leaf_nulls: HashMap<String, (u64, usize)> = HashMap::new();
+
+    for rg_idx in 0..num_rgs {
+        let rg = meta.row_group(rg_idx);
+        for c_idx in 0..rg.num_columns() {
+            let col = rg.column(c_idx);
+            let cname = match col.compression() {
+                parquet::basic::Compression::UNCOMPRESSED => "uncompressed",
+                parquet::basic::Compression::SNAPPY => "snappy",
+                parquet::basic::Compression::GZIP(_) => "gzip",
+                parquet::basic::Compression::LZO => "lzo",
+                parquet::basic::Compression::BROTLI(_) => "brotli",
+                parquet::basic::Compression::LZ4 | parquet::basic::Compression::LZ4_RAW => "lz4",
+                parquet::basic::Compression::ZSTD(_) => "zstd",
+            }
+            .to_string();
+            codecs.insert(cname);
+            total_uncompressed =
+                total_uncompressed.saturating_add(col.uncompressed_size().max(0) as u64);
+            if let Some(root_name) = col.column_descr().path().parts().first() {
+                if let Some(st) = col.statistics() {
+                    if let Some(nc) = st.null_count_opt() {
+                        let entry = leaf_nulls.entry(root_name.clone()).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(nc);
+                        entry.1 += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let codec_list: Vec<String> = codecs.into_iter().collect();
+    let codec_summary = if codec_list.is_empty() {
+        "none".to_string()
+    } else {
+        codec_list.join("+")
+    };
+    let mut metadata = BTreeMap::new();
+    metadata.insert("row_groups".to_string(), num_rgs.to_string());
+    metadata.insert("compression".to_string(), codec_summary.clone());
+    if total_uncompressed > 0 {
+        metadata.insert("uncompressed".to_string(), human_bytes(total_uncompressed));
+    }
+    if let Some(cb) = file_meta.created_by() {
+        if !cb.trim().is_empty() {
+            metadata.insert("created_by".to_string(), truncate_head(cb.trim(), 60));
+        }
+    }
+
+    let selected = select_columns(&schema, opts.filter.as_deref(), opts.limit)?;
+    let columns: Vec<ColumnInfo> = selected
+        .iter()
+        .map(|&idx| {
+            let f = schema.field(idx);
+            let null_count = leaf_nulls
+                .get(f.name())
+                .filter(|(_, seen)| *seen == num_rgs)
+                .map(|(nc, _)| *nc)
+                .unwrap_or(0);
+            ColumnInfo {
+                name: f.name().clone(),
+                dtype: fmt_arrow_type(f.data_type()),
+                null_count,
+                unique_sample: None,
+                stats: None,
+                top_values: Vec::new(),
+            }
+        })
+        .collect();
+
+    Ok(InspectReport {
+        path: display_path.to_string(),
+        format: format!("parquet ({codec_summary}, {num_rgs} rg)"),
+        size_bytes,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::Table {
+            rows: total_rows,
+            rows_exact: true,
+            cols: schema.fields().len(),
+            metadata,
+            columns,
+            sample_rows: Vec::new(),
+        },
+        anomalies: Vec::new(),
+        next_hints: Vec::new(),
+    })
+}
+
 pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let size_bytes = file

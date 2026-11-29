@@ -499,6 +499,43 @@ fn push_val(stack: &mut Vec<StackItem>, v: PickleValue) -> Result<(), String> {
     Ok(())
 }
 
+/// Check whether `bytes` contains all leading pickle streams without hitting a truncated EOF
+/// mid-stream. Used for bounded HTTP Range peeking of legacy pre-ZIP PyTorch `.bin`/`.pt` files
+/// where pickle streams sit at byte 0 followed by raw binary tensor storage.
+pub fn is_complete_pickle_prefix(bytes: &[u8], at_file_eof: bool) -> bool {
+    let mut arena = PickleArena::default();
+    let mut audit = AuditLog::default();
+    let mut max_protocol = 0u8;
+    let mut total_ops = 0usize;
+    let mut streams = 0usize;
+    let mut reader = Reader::new(bytes);
+
+    while reader.remaining() > 0 {
+        let start_pos = reader.pos;
+        match run_single_stream(
+            &mut reader,
+            &mut arena,
+            &mut audit,
+            "",
+            0,
+            &mut max_protocol,
+            &mut total_ops,
+        ) {
+            Ok(_) => {
+                streams += 1;
+            }
+            Err(e) => {
+                if e.contains("unexpected EOF") {
+                    return false;
+                }
+                // Stopped on non-pickle raw binary tensor payload after parsing complete streams.
+                return streams >= 1 && reader.pos > start_pos;
+            }
+        }
+    }
+    streams >= 1 && at_file_eof
+}
+
 /// Analyze one or more concatenated pickle streams without executing any code.
 pub fn analyze_pickle(bytes: &[u8]) -> Result<PickleAnalysis, String> {
     let mut arena = PickleArena::default();

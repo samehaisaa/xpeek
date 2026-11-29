@@ -118,6 +118,98 @@ fn parse_numpy_descr(descr: &str) -> (String, bool) {
     (norm.to_string(), big_endian)
 }
 
+pub fn inspect_npy_header_bytes(
+    bytes: &[u8],
+    display_path: &str,
+    size_bytes: u64,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let hdr = parse_npy_header(bytes)?;
+    let numel = hdr
+        .shape
+        .iter()
+        .copied()
+        .fold(1u64, |a, d| a.saturating_mul(d));
+    let payload_bytes = size_bytes.saturating_sub(hdr.data_offset as u64);
+    let mut anomalies: Vec<Anomaly> = Vec::new();
+    let name = display_path
+        .rsplit(['/', '\\'])
+        .next()
+        .and_then(|s| s.strip_suffix(".npy"))
+        .unwrap_or("array")
+        .to_string();
+
+    if opts.verify_integrity && size_bytes > 0 {
+        if let Some(elem_size) = dtype_byte_size(&hdr.dtype) {
+            let expected = numel.saturating_mul(elem_size as u64);
+            if payload_bytes < expected {
+                anomalies.push(Anomaly {
+                    severity: Severity::Error,
+                    code: "truncated_payload".to_string(),
+                    target: name.clone(),
+                    message: format!(
+                        "payload has {payload_bytes} bytes, expected at least {expected}"
+                    ),
+                });
+            }
+        }
+    }
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "npy_version".to_string(),
+        format!("{}.{}", hdr.version.0, hdr.version.1),
+    );
+    metadata.insert(
+        "order".to_string(),
+        if hdr.fortran_order { "F" } else { "C" }.to_string(),
+    );
+    let mut dtype_counts = BTreeMap::new();
+    dtype_counts.insert(hdr.dtype.clone(), 1);
+    let mut dtype_bytes = BTreeMap::new();
+    dtype_bytes.insert(hdr.dtype.clone(), payload_bytes);
+
+    Ok(InspectReport {
+        path: display_path.to_string(),
+        format: "npy".to_string(),
+        size_bytes,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::TensorTree {
+            tensor_count: 1,
+            total_params: numel,
+            dtype_counts,
+            dtype_bytes,
+            metadata,
+            tensors: vec![TensorInfo {
+                name,
+                shape: hdr.shape,
+                dtype: hdr.dtype,
+                nbytes: payload_bytes,
+                numel,
+                compression: None,
+                stats: None,
+            }],
+            truncated: 0,
+        },
+        anomalies,
+        next_hints: Vec::new(),
+    })
+}
+
+pub fn load_npy_header_for_diff(bytes: &[u8]) -> Result<(String, Vec<NamedTensorData>), String> {
+    let hdr = parse_npy_header(bytes)?;
+    Ok((
+        "npy".to_string(),
+        vec![NamedTensorData {
+            name: "array".to_string(),
+            shape: hdr.shape,
+            dtype: hdr.dtype,
+            values: None,
+        }],
+    ))
+}
+
 pub fn inspect_npy(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let size_bytes = file

@@ -1,5 +1,5 @@
 use crate::diff::{diff_paths, DiffOptions};
-use crate::formats::{inspect_path, slice_tensor_or_table, InspectOptions};
+use crate::formats::{inspect_path, slice_tensor_or_table_with_opts, InspectOptions};
 use crate::render::{render_diff_with_opts, render_inspect_with_opts, OutputMode, RenderOptions};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -11,14 +11,15 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "xpeek_inspect",
-            "description": "Fast (<20 ms) header/mmap metadata inspection of ML and data files or directories (.parquet, .arrow, .safetensors, .pt/.pth/.pkl, .onnx, .npy/.npz, .gguf, .csv/.tsv/.jsonl) without Python or executing pickle code.",
+            "description": "Fast header/mmap or remote HTTP Range (hf://, https://) metadata inspection of ML and data files or directories (.parquet, .arrow, .safetensors, .pt/.pth/.pkl, .onnx, .npy/.npz, .gguf, .csv/.tsv/.jsonl) without Python or executing pickle code.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File or directory path to inspect" },
+                    "path": { "type": "string", "description": "Local file/directory path or remote URI (hf://org/repo, https://...)" },
                     "filter": { "type": "string", "description": "Optional glob filter for tensor, column, or file names" },
                     "group": { "type": "boolean", "description": "Collapse repeated indexed layers (e.g. model.layers.[0..31].q_proj)" },
                     "recursive": { "type": "boolean", "description": "Scan subdirectories when path is a directory" },
+                    "offline": { "type": "boolean", "description": "Disable remote HTTP Range requests" },
                     "limit": { "type": "integer", "description": "Max items to return (0 = unlimited, default 40)" }
                 },
                 "required": ["path"]
@@ -109,6 +110,10 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                     .get("recursive")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                offline: args
+                    .get("offline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 ..Default::default()
             };
             let rep = inspect_path(Path::new(path_s), &opts)?;
@@ -166,7 +171,11 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(12);
-            let text = slice_tensor_or_table(Path::new(path_s), selector, head)?;
+            let offline = args
+                .get("offline")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let text = slice_tensor_or_table_with_opts(Path::new(path_s), selector, head, offline)?;
             Ok((text, false))
         }
         "xpeek_diff" => {
@@ -191,6 +200,10 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize)
                     .unwrap_or(40),
+                offline: args
+                    .get("offline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             };
             let rep = diff_paths(Path::new(path_a), Path::new(path_b), &opts)?;
             let failed = !rep.passed;
@@ -218,6 +231,10 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                 max_elements,
                 recursive: args
                     .get("recursive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                offline: args
+                    .get("offline")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 ..Default::default()

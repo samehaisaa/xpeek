@@ -186,13 +186,20 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
                     format_dtype_breakdown(dtype_counts, dtype_bytes)
                 );
             }
-            if !metadata.is_empty() {
-                let pairs: Vec<String> = metadata
-                    .iter()
-                    .take(8)
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect();
-                let _ = writeln!(out, "{}     {}", st.dim("Meta:"), pairs.join("  "));
+            if let Some(fetched) = metadata.get("remote_fetched") {
+                let _ = writeln!(out, "{}   {fetched}", st.dim("Remote:"));
+            }
+            if let Some(vram) = metadata.get("vram_est") {
+                let _ = writeln!(out, "{}     {vram}", st.dim("VRAM:"));
+            }
+            let meta_pairs: Vec<String> = metadata
+                .iter()
+                .filter(|(k, _)| k.as_str() != "remote_fetched" && k.as_str() != "vram_est")
+                .take(8)
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            if !meta_pairs.is_empty() {
+                let _ = writeln!(out, "{}     {}", st.dim("Meta:"), meta_pairs.join("  "));
             }
             let has_stats = tensors.iter().any(|t| t.stats.is_some());
             if tensors.is_empty() {
@@ -326,13 +333,20 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
                 cols,
                 st.dim(&format!("{:.1} ms", r.elapsed_ms))
             );
-            if !metadata.is_empty() {
-                let pairs: Vec<String> = metadata
-                    .iter()
-                    .take(8)
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect();
-                let _ = writeln!(out, "{}     {}", st.dim("Meta:"), pairs.join("  "));
+            if let Some(fetched) = metadata.get("remote_fetched") {
+                let _ = writeln!(out, "{}   {fetched}", st.dim("Remote:"));
+            }
+            if let Some(vram) = metadata.get("vram_est") {
+                let _ = writeln!(out, "{}     {vram}", st.dim("VRAM:"));
+            }
+            let meta_pairs: Vec<String> = metadata
+                .iter()
+                .filter(|(k, _)| k.as_str() != "remote_fetched" && k.as_str() != "vram_est")
+                .take(8)
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            if !meta_pairs.is_empty() {
+                let _ = writeln!(out, "{}     {}", st.dim("Meta:"), meta_pairs.join("  "));
             }
             let has_stats = columns.iter().any(|c| c.stats.is_some());
             if has_stats {
@@ -537,9 +551,20 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
                     format_dtype_breakdown(dtype_counts, dtype_bytes)
                 );
             }
-            if !metadata.is_empty() {
+            if let Some(fetched) = metadata.get("remote_fetched") {
+                let _ = writeln!(out, "remote_fetched: {fetched}");
+            }
+            if let Some(vram) = metadata.get("vram_est") {
+                let _ = writeln!(out, "vram_est: {vram}");
+            }
+            let other_meta: Vec<(&String, &String)> = metadata
+                .iter()
+                .filter(|(k, _)| k.as_str() != "remote_fetched" && k.as_str() != "vram_est")
+                .take(8)
+                .collect();
+            if !other_meta.is_empty() {
                 let _ = writeln!(out, "meta:");
-                for (k, v) in metadata.iter().take(8) {
+                for (k, v) in other_meta {
                     let _ = writeln!(out, "  {k}: {v}");
                 }
             }
@@ -610,9 +635,20 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
         } => {
             let _ = writeln!(out, "rows: {rows} (exact={rows_exact})");
             let _ = writeln!(out, "cols_total: {cols}");
-            if !metadata.is_empty() {
+            if let Some(fetched) = metadata.get("remote_fetched") {
+                let _ = writeln!(out, "remote_fetched: {fetched}");
+            }
+            if let Some(vram) = metadata.get("vram_est") {
+                let _ = writeln!(out, "vram_est: {vram}");
+            }
+            let other_meta: Vec<(&String, &String)> = metadata
+                .iter()
+                .filter(|(k, _)| k.as_str() != "remote_fetched" && k.as_str() != "vram_est")
+                .take(8)
+                .collect();
+            if !other_meta.is_empty() {
                 let _ = writeln!(out, "meta:");
-                for (k, v) in metadata.iter().take(8) {
+                for (k, v) in other_meta {
                     let _ = writeln!(out, "  {k}: {v}");
                 }
             }

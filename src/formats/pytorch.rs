@@ -689,6 +689,105 @@ pub fn inspect_pytorch_zip(
     })
 }
 
+pub fn inspect_pickle_bytes(
+    bytes: &[u8],
+    display_path: &str,
+    format_prefix: &str,
+    size_bytes: u64,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let analysis = analyze_pickle(bytes)?;
+    let (all_tensors, mut metadata) = collect_tensors(&analysis);
+    metadata.insert("pickle_protocol".to_string(), analysis.protocol.to_string());
+    metadata.insert("opcodes_scanned".to_string(), analysis.op_count.to_string());
+
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
+    let mut total_params = 0u64;
+    let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut matched = Vec::new();
+    for t in all_tensors {
+        total_params = total_params.saturating_add(t.numel);
+        *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
+        if let Some(m) = &matcher {
+            if !m.is_match(&t.name) {
+                continue;
+            }
+        }
+        matched.push(t);
+    }
+
+    let total_matched = matched.len();
+    let show = if opts.limit == 0 {
+        total_matched
+    } else {
+        total_matched.min(opts.limit)
+    };
+    let truncated = total_matched.saturating_sub(show);
+    let tensors: Vec<TensorInfo> = matched
+        .into_iter()
+        .take(show)
+        .map(|t| TensorInfo {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            nbytes: t.nbytes,
+            numel: t.numel,
+            compression: None,
+            stats: None,
+        })
+        .collect();
+
+    Ok(InspectReport {
+        path: display_path.to_string(),
+        format: format!("{format_prefix} (pickle v{})", analysis.protocol),
+        size_bytes,
+        elapsed_ms: 0.0,
+        security: Some(analysis.security),
+        payload: ArtifactPayload::TensorTree {
+            tensor_count: total_matched,
+            total_params,
+            dtype_counts,
+            dtype_bytes,
+            metadata,
+            tensors,
+            truncated,
+        },
+        anomalies: Vec::new(),
+        next_hints: vec![format!("xpeek check {display_path}")],
+    })
+}
+
+pub fn load_pickle_bytes_for_diff(
+    bytes: &[u8],
+    format_prefix: &str,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    let analysis = analyze_pickle(bytes)?;
+    let (tensors, _) = collect_tensors(&analysis);
+    let out = tensors
+        .into_iter()
+        .map(|t| NamedTensorData {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            values: None,
+        })
+        .collect();
+    Ok((
+        format!("{format_prefix} (pickle v{})", analysis.protocol),
+        out,
+    ))
+}
+
 pub fn inspect_raw_pickle(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let size_bytes = file

@@ -1,5 +1,5 @@
 use crate::formats::{InspectOptions, NamedTensorData};
-use crate::ir::{truncate_head, ArtifactPayload, InspectReport, TensorInfo};
+use crate::ir::{human_bytes, truncate_head, ArtifactPayload, InspectReport, TensorInfo};
 use globset::Glob;
 use memmap2::Mmap;
 use std::collections::BTreeMap;
@@ -224,22 +224,78 @@ fn parse_gguf(mmap: &[u8]) -> Result<ParsedGguf, String> {
     })
 }
 
-pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
-    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
-    let size_bytes = file
-        .metadata()
-        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
-        .len();
-    if size_bytes < 4 {
-        return Err("invalid GGUF file: smaller than 4-byte magic".to_string());
+fn estimate_gguf_vram(metadata: &BTreeMap<String, String>, weights_bytes: u64) -> Option<String> {
+    if weights_bytes == 0 {
+        return None;
     }
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
+    let arch = metadata.get("general.architecture")?;
+    let get_u64 = |suffix: &str| -> Option<u64> {
+        metadata
+            .get(&format!("{arch}.{suffix}"))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    let n_layers = get_u64("block_count")?;
+    let n_embd = get_u64("embedding_length")?;
+    let n_heads = get_u64("attention.head_count")?;
+    if n_layers == 0 || n_heads == 0 {
+        return None;
+    }
+    let kv_key = format!("{arch}.attention.head_count_kv");
+    let n_kv_heads = match metadata.get(&kv_key) {
+        Some(raw) => raw.parse::<u64>().ok()?,
+        None => n_heads,
+    };
+    let head_dim_k = get_u64("attention.key_length").unwrap_or(n_embd / n_heads);
+    let head_dim_v = get_u64("attention.value_length").unwrap_or(head_dim_k);
+    if n_kv_heads == 0 || head_dim_k == 0 {
+        return None;
+    }
+    // FP16 KV cache: 2 bytes per scalar across K and V for each layer & KV head.
+    let kv_bytes_per_tok = n_layers
+        .saturating_mul(n_kv_heads)
+        .saturating_mul(head_dim_k.saturating_add(head_dim_v))
+        .saturating_mul(2);
+    if kv_bytes_per_tok == 0 {
+        return None;
+    }
 
+    let max_ctx = get_u64("context_length").unwrap_or(32_768);
+    let mut ctx_tiers: Vec<(u64, String)> = Vec::new();
+    for &(ctx, label) in &[(4096u64, "4K"), (8192u64, "8K"), (32768u64, "32K")] {
+        if ctx <= max_ctx {
+            ctx_tiers.push((ctx, label.to_string()));
+        }
+    }
+    if ctx_tiers.is_empty() && max_ctx > 0 {
+        ctx_tiers.push((max_ctx, format!("{max_ctx}")));
+    }
+    let kv_parts: Vec<String> = ctx_tiers
+        .into_iter()
+        .map(|(ctx, lbl)| {
+            format!(
+                "+{} @{lbl}",
+                human_bytes(kv_bytes_per_tok.saturating_mul(ctx))
+            )
+        })
+        .collect();
+    Some(format!(
+        "{} weights ({} fp16 kv)",
+        human_bytes(weights_bytes),
+        kv_parts.join(", ")
+    ))
+}
+
+pub fn inspect_bytes(
+    bytes: &[u8],
+    display_path: &str,
+    size_bytes: u64,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
     let ParsedGguf {
         version,
         mut metadata,
         tensors: all_tensors,
-    } = parse_gguf(&mmap)?;
+    } = parse_gguf(bytes)?;
     let matcher = match &opts.filter {
         Some(pat) => Some(
             Glob::new(pat)
@@ -250,11 +306,13 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     };
 
     let mut total_params = 0u64;
+    let mut total_weight_bytes = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut filtered = Vec::new();
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
+        total_weight_bytes = total_weight_bytes.saturating_add(t.nbytes);
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
         *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
         if let Some(m) = &matcher {
@@ -264,6 +322,15 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
         }
         filtered.push(t);
     }
+
+    let vram_est = estimate_gguf_vram(
+        &metadata,
+        if total_weight_bytes > 0 {
+            total_weight_bytes
+        } else {
+            size_bytes
+        },
+    );
 
     let total_matched = filtered.len();
     let show = if opts.limit == 0 {
@@ -275,22 +342,26 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     let tensors: Vec<TensorInfo> = filtered.into_iter().take(show).collect();
 
     // Trim metadata to the most informative keys if very large.
-    if metadata.len() > 16 {
+    if metadata.len() > 8 {
         let kept: BTreeMap<String, String> = metadata
             .into_iter()
             .filter(|(k, _)| {
-                k.starts_with("general.")
+                matches!(k.as_str(), "general.architecture" | "general.name")
                     || k.ends_with(".context_length")
                     || k.ends_with(".embedding_length")
                     || k.ends_with(".block_count")
-                    || k.ends_with(".head_count")
+                    || k.ends_with(".attention.head_count")
+                    || k.ends_with(".attention.head_count_kv")
             })
             .collect();
         metadata = kept;
     }
+    if let Some(vram) = vram_est {
+        metadata.insert("vram_est".to_string(), vram);
+    }
 
     Ok(InspectReport {
-        path: path.display().to_string(),
+        path: display_path.to_string(),
         format: format!("gguf v{version}"),
         size_bytes,
         elapsed_ms: 0.0,
@@ -305,8 +376,37 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
             truncated,
         },
         anomalies: Vec::new(),
-        next_hints: vec![format!("xpeek {} --filter \"*attn*\"", path.display())],
+        next_hints: vec![format!("xpeek {display_path} --filter \"*attn*\"")],
     })
+}
+
+pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    if size_bytes < 4 {
+        return Err("invalid GGUF file: smaller than 4-byte magic".to_string());
+    }
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
+    inspect_bytes(&mmap, &path.display().to_string(), size_bytes, opts)
+}
+
+pub fn load_for_diff_bytes(bytes: &[u8]) -> Result<(String, Vec<NamedTensorData>), String> {
+    let ParsedGguf {
+        version, tensors, ..
+    } = parse_gguf(bytes)?;
+    let out = tensors
+        .into_iter()
+        .map(|t| NamedTensorData {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            values: None,
+        })
+        .collect();
+    Ok((format!("gguf v{version}"), out))
 }
 
 pub fn load_for_diff(path: &Path) -> Result<(String, Vec<NamedTensorData>), String> {
@@ -319,17 +419,5 @@ pub fn load_for_diff(path: &Path) -> Result<(String, Vec<NamedTensorData>), Stri
         return Err("invalid GGUF file: smaller than 4-byte magic".to_string());
     }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
-    let ParsedGguf {
-        version, tensors, ..
-    } = parse_gguf(&mmap)?;
-    let out = tensors
-        .into_iter()
-        .map(|t| NamedTensorData {
-            name: t.name,
-            shape: t.shape,
-            dtype: t.dtype,
-            values: None,
-        })
-        .collect();
-    Ok((format!("gguf v{version}"), out))
+    load_for_diff_bytes(&mmap)
 }

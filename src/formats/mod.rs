@@ -52,6 +52,7 @@ pub struct InspectOptions {
     pub max_elements: usize,
     pub sample_rows: usize,
     pub recursive: bool,
+    pub offline: bool,
 }
 
 impl Default for InspectOptions {
@@ -64,6 +65,7 @@ impl Default for InspectOptions {
             max_elements: 250_000,
             sample_rows: 0,
             recursive: false,
+            offline: false,
         }
     }
 }
@@ -423,6 +425,7 @@ pub fn inspect_directory(dir: &Path, opts: &InspectOptions) -> Result<InspectRep
         max_elements: opts.max_elements,
         sample_rows: 0,
         recursive: false,
+        offline: opts.offline,
     };
 
     let mut entries = Vec::with_capacity(show);
@@ -575,6 +578,11 @@ pub fn inspect_directory(dir: &Path, opts: &InspectOptions) -> Result<InspectRep
 }
 
 pub fn inspect_path(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
+    let raw = path.to_string_lossy();
+    if crate::remote::is_remote_str(&raw) {
+        return crate::remote::inspect_remote(&raw, opts);
+    }
+
     let start = Instant::now();
     if !path.exists() {
         return Err(format!("file not found: '{}'", path.display()));
@@ -617,6 +625,19 @@ pub fn slice_tensor_or_table(
     selector: Option<&str>,
     head: usize,
 ) -> Result<String, String> {
+    slice_tensor_or_table_with_opts(path, selector, head, false)
+}
+
+pub fn slice_tensor_or_table_with_opts(
+    path: &Path,
+    selector: Option<&str>,
+    head: usize,
+    offline: bool,
+) -> Result<String, String> {
+    let raw = path.to_string_lossy();
+    if crate::remote::is_remote_str(&raw) {
+        return crate::remote::slice_remote(&raw, selector, head, offline);
+    }
     let (actual_path, lfs_info) = resolve_maybe_lfs(path);
     if let Some((_, _, false)) = lfs_info {
         return Err("file is an unfetched Git LFS pointer; run `git lfs pull` first".to_string());

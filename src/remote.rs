@@ -1,0 +1,1639 @@
+use crate::formats::columnar::inspect_parquet_footer_bytes;
+use crate::formats::gguf::{
+    inspect_bytes as inspect_gguf_bytes, load_for_diff_bytes as load_gguf_diff_bytes,
+};
+use crate::formats::numpy::{inspect_npy_header_bytes, load_npy_header_for_diff, parse_npy_header};
+use crate::formats::pickle::is_complete_pickle_prefix;
+use crate::formats::pytorch::{inspect_pickle_bytes, load_pickle_bytes_for_diff};
+use crate::formats::safetensors::{
+    build_report_from_header, inspect_index_str, parse_header, ParsedHeader, RawTensorMeta,
+};
+use crate::formats::{InspectOptions, NamedTensorData};
+use crate::ir::{human_bytes, ArtifactPayload, DirEntrySummary, InspectReport};
+use crate::stats::{decode_values_from_raw_bytes, dtype_byte_size};
+use flate2::read::DeflateDecoder;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const MAX_REMOTE_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_SINGLE_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SHARDS_CONCURRENT_PEEK: usize = 64;
+const SHARD_BATCH_SIZE: usize = 16;
+
+pub fn is_remote_str(s: &str) -> bool {
+    s.starts_with("hf://") || s.starts_with("https://") || s.starts_with("http://")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKind {
+    Safetensors,
+    SafetensorsIndex,
+    Gguf,
+    PyTorch,
+    Parquet,
+    Npy,
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedTarget {
+    File {
+        url: String,
+        display: String,
+        kind: Option<RemoteKind>,
+    },
+    HfRepo {
+        repo_id: String,
+        revision: String,
+        is_dataset: bool,
+        subpath: Option<String>,
+        display: String,
+    },
+}
+
+fn hf_endpoint() -> String {
+    std::env::var("HF_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://huggingface.co".to_string())
+}
+
+fn hf_token() -> Option<String> {
+    std::env::var("HF_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn looks_like_remote_file(name: &str) -> bool {
+    infer_kind_from_url(name).is_some()
+}
+
+pub fn infer_kind_from_url(url_or_path: &str) -> Option<RemoteKind> {
+    let clean = url_or_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url_or_path)
+        .to_ascii_lowercase();
+    if clean.ends_with(".safetensors.index.json") {
+        return Some(RemoteKind::SafetensorsIndex);
+    }
+    if clean.ends_with(".safetensors") {
+        return Some(RemoteKind::Safetensors);
+    }
+    if clean.ends_with(".gguf") {
+        return Some(RemoteKind::Gguf);
+    }
+    if clean.ends_with(".pt")
+        || clean.ends_with(".pth")
+        || clean.ends_with(".ckpt")
+        || clean.ends_with(".pkl")
+        || clean.ends_with(".pickle")
+        || clean.ends_with(".bin")
+    {
+        return Some(RemoteKind::PyTorch);
+    }
+    if clean.ends_with(".parquet") || clean.ends_with(".pq") {
+        return Some(RemoteKind::Parquet);
+    }
+    if clean.ends_with(".npy") {
+        return Some(RemoteKind::Npy);
+    }
+    None
+}
+
+fn hf_resolve_url(
+    endpoint: &str,
+    is_dataset: bool,
+    repo_id: &str,
+    rev: &str,
+    path: &str,
+) -> String {
+    let trimmed = path.trim_start_matches('/');
+    if is_dataset {
+        format!("{endpoint}/datasets/{repo_id}/resolve/{rev}/{trimmed}")
+    } else {
+        format!("{endpoint}/{repo_id}/resolve/{rev}/{trimmed}")
+    }
+}
+
+fn split_repo_rev(seg: &str) -> (&str, String) {
+    match seg.split_once('@') {
+        Some((repo, rev)) if !rev.is_empty() => (repo, rev.to_string()),
+        _ => (seg, "main".to_string()),
+    }
+}
+
+fn parse_target(raw: &str) -> Result<ResolvedTarget, String> {
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        let kind = infer_kind_from_url(raw);
+        return Ok(ResolvedTarget::File {
+            url: raw.to_string(),
+            display: raw.to_string(),
+            kind,
+        });
+    }
+    let Some(rest) = raw.strip_prefix("hf://") else {
+        return Err(format!("not a remote URI: '{raw}'"));
+    };
+    let rest = rest.trim_matches('/');
+    if rest.is_empty() {
+        return Err(
+            "empty hf:// URI (example: hf://org/repo or hf://org/repo/model.safetensors)"
+                .to_string(),
+        );
+    }
+
+    let endpoint = hf_endpoint();
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (is_dataset, start_idx) = if parts[0] == "datasets" {
+        (true, 1usize)
+    } else {
+        (false, 0usize)
+    };
+    let segs = &parts[start_idx..];
+    if segs.is_empty() {
+        return Err(format!("incomplete Hugging Face URI '{raw}'"));
+    }
+
+    if segs.len() == 1 {
+        let (repo, rev) = split_repo_rev(segs[0]);
+        return Ok(ResolvedTarget::HfRepo {
+            repo_id: repo.to_string(),
+            revision: rev,
+            is_dataset,
+            subpath: None,
+            display: raw.to_string(),
+        });
+    }
+
+    // Handle single-ownerless HF models like `hf://gpt2/model.safetensors` vs `hf://org/repo`.
+    if !is_dataset && segs.len() == 2 && looks_like_remote_file(segs[1]) {
+        let (repo, rev) = split_repo_rev(segs[0]);
+        let url = hf_resolve_url(&endpoint, false, repo, &rev, segs[1]);
+        return Ok(ResolvedTarget::File {
+            kind: infer_kind_from_url(segs[1]),
+            url,
+            display: raw.to_string(),
+        });
+    }
+
+    let org = segs[0];
+    let (repo_name, rev) = split_repo_rev(segs[1]);
+    let repo_id = format!("{org}/{repo_name}");
+
+    if segs.len() == 2 {
+        return Ok(ResolvedTarget::HfRepo {
+            repo_id,
+            revision: rev,
+            is_dataset,
+            subpath: None,
+            display: raw.to_string(),
+        });
+    }
+
+    let file_path = segs[2..].join("/");
+    if let Some(kind) = infer_kind_from_url(&file_path) {
+        let url = hf_resolve_url(&endpoint, is_dataset, &repo_id, &rev, &file_path);
+        Ok(ResolvedTarget::File {
+            url,
+            display: raw.to_string(),
+            kind: Some(kind),
+        })
+    } else {
+        Ok(ResolvedTarget::HfRepo {
+            repo_id,
+            revision: rev,
+            is_dataset,
+            subpath: Some(file_path),
+            display: raw.to_string(),
+        })
+    }
+}
+
+struct RangeChunk {
+    bytes: Vec<u8>,
+    start: u64,
+    total_size: Option<u64>,
+}
+
+struct RemoteClient {
+    agent: ureq::Agent,
+    hf_base: String,
+    token: Option<String>,
+    bytes_fetched: AtomicU64,
+    requests: AtomicU64,
+}
+
+impl RemoteClient {
+    fn new() -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .http_status_as_error(false)
+            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
+            .user_agent(concat!("xpeek/", env!("CARGO_PKG_VERSION")))
+            .build();
+        Self {
+            agent: config.into(),
+            hf_base: hf_endpoint(),
+            token: hf_token(),
+            bytes_fetched: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+        }
+    }
+
+    fn fetched(&self) -> u64 {
+        self.bytes_fetched.load(Ordering::Relaxed)
+    }
+
+    fn req_count(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    fn remaining_budget(&self) -> Result<u64, String> {
+        let used = self.fetched();
+        if used >= MAX_REMOTE_BUDGET_BYTES {
+            return Err(format!(
+                "remote inspection exceeded {} safety budget",
+                human_bytes(MAX_REMOTE_BUDGET_BYTES)
+            ));
+        }
+        Ok(MAX_REMOTE_BUDGET_BYTES - used)
+    }
+
+    fn add_auth(
+        &self,
+        url: &str,
+        req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        if let Some(tok) = &self.token {
+            if url.starts_with(&self.hf_base) {
+                return req.header("Authorization", &format!("Bearer {tok}"));
+            }
+        }
+        req
+    }
+
+    fn check_status(status: u16, url: &str) -> Result<(), String> {
+        match status {
+            200 | 206 => Ok(()),
+            401 | 403 => Err(format!(
+                "remote access denied (HTTP {status}) for '{url}'; set HF_TOKEN for private or gated Hugging Face repos"
+            )),
+            404 => Err(format!("remote resource not found (HTTP 404): '{url}'")),
+            other => Err(format!("remote request failed (HTTP {other}) for '{url}'")),
+        }
+    }
+
+    fn get_small_bytes(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        let cap = max_bytes.min(self.remaining_budget()?);
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let req = self.add_auth(url, self.agent.get(url));
+        let mut resp = req
+            .call()
+            .map_err(|e| format!("remote GET failed for '{url}': {e}"))?;
+        let status = resp.status().as_u16();
+        Self::check_status(status, url)?;
+        if let Some(cl) = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if cl > cap {
+                return Err(format!(
+                    "remote payload ({}) exceeds {} safety cap",
+                    human_bytes(cl),
+                    human_bytes(cap)
+                ));
+            }
+        }
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(cap)
+            .read_to_vec()
+            .map_err(|e| format!("failed reading remote response from '{url}': {e}"))?;
+        self.bytes_fetched
+            .fetch_add(body.len() as u64, Ordering::Relaxed);
+        Ok(body)
+    }
+
+    fn get_range_exact(
+        &self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<RangeChunk, String> {
+        let want = end_inclusive
+            .checked_sub(start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| "invalid byte range".to_string())?;
+        let cap = want.min(self.remaining_budget()?);
+        if want > cap {
+            return Err(format!(
+                "remote range request ({}) exceeds remaining {} safety budget",
+                human_bytes(want),
+                human_bytes(cap)
+            ));
+        }
+
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let range_val = format!("bytes={start}-{end_inclusive}");
+        let req = self
+            .add_auth(url, self.agent.get(url))
+            .header("Range", &range_val);
+        let mut resp = req
+            .call()
+            .map_err(|e| format!("remote range request failed for '{url}': {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 416 {
+            let total = parse_content_range_total(
+                resp.headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            return Err(format!(
+                "range {range_val} unsatisfiable (remote size: {})",
+                total
+                    .map(human_bytes)
+                    .unwrap_or_else(|| "unknown".to_string())
+            ));
+        }
+        Self::check_status(status, url)?;
+
+        if status == 200 {
+            let cl = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            if cl.is_none() || cl.unwrap() > cap {
+                return Err(format!(
+                    "remote server ignored HTTP Range header for '{url}' (refusing full download)"
+                ));
+            }
+            let full = resp
+                .body_mut()
+                .with_config()
+                .limit(cap)
+                .read_to_vec()
+                .map_err(|e| format!("failed reading remote response: {e}"))?;
+            self.bytes_fetched
+                .fetch_add(full.len() as u64, Ordering::Relaxed);
+            let total = full.len() as u64;
+            let s = (start as usize).min(full.len());
+            let e = ((end_inclusive as usize).saturating_add(1)).min(full.len());
+            return Ok(RangeChunk {
+                bytes: full[s..e].to_vec(),
+                start,
+                total_size: Some(total),
+            });
+        }
+
+        let cr = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let (parsed_start, total_size) = parse_content_range(cr.as_deref());
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(cap + 1024)
+            .read_to_vec()
+            .map_err(|e| format!("failed reading partial content from '{url}': {e}"))?;
+        self.bytes_fetched
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(RangeChunk {
+            bytes,
+            start: parsed_start.unwrap_or(start),
+            total_size,
+        })
+    }
+
+    fn get_suffix(&self, url: &str, suffix_len: u64) -> Result<RangeChunk, String> {
+        let cap = suffix_len.min(self.remaining_budget()?);
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let range_val = format!("bytes=-{suffix_len}");
+        let req = self
+            .add_auth(url, self.agent.get(url))
+            .header("Range", &range_val);
+        let mut resp = req
+            .call()
+            .map_err(|e| format!("remote suffix range failed for '{url}': {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 416 {
+            // File may be smaller than suffix_len on strict servers; fall back to bounded prefix.
+            return self.get_range_exact(url, 0, suffix_len.saturating_sub(1));
+        }
+        Self::check_status(status, url)?;
+        if status == 200 {
+            let cl = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            if cl.is_none() || cl.unwrap() > cap {
+                return Err(format!(
+                    "remote server ignored HTTP Range header for '{url}' (refusing full download)"
+                ));
+            }
+            let bytes = resp
+                .body_mut()
+                .with_config()
+                .limit(cap)
+                .read_to_vec()
+                .map_err(|e| format!("failed reading remote response: {e}"))?;
+            let total = bytes.len() as u64;
+            self.bytes_fetched.fetch_add(total, Ordering::Relaxed);
+            return Ok(RangeChunk {
+                bytes,
+                start: 0,
+                total_size: Some(total),
+            });
+        }
+        let cr = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let (parsed_start, total_size) = parse_content_range(cr.as_deref());
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(cap + 1024)
+            .read_to_vec()
+            .map_err(|e| format!("failed reading remote suffix from '{url}': {e}"))?;
+        self.bytes_fetched
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let start = parsed_start.unwrap_or_else(|| {
+            total_size
+                .map(|t| t.saturating_sub(bytes.len() as u64))
+                .unwrap_or(0)
+        });
+        Ok(RangeChunk {
+            bytes,
+            start,
+            total_size,
+        })
+    }
+}
+
+fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
+    let h = header?;
+    let (_, total_str) = h.split_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+fn parse_content_range(header: Option<&str>) -> (Option<u64>, Option<u64>) {
+    let Some(h) = header else {
+        return (None, None);
+    };
+    let rest = h.trim().strip_prefix("bytes ").unwrap_or(h.trim());
+    let (range_part, total_part) = match rest.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (rest, None),
+    };
+    let total = total_part.and_then(|s| s.trim().parse::<u64>().ok());
+    let start = range_part
+        .split_once('-')
+        .and_then(|(s, _)| s.trim().parse::<u64>().ok());
+    (start, total)
+}
+
+fn attach_remote_meta(report: &mut InspectReport, fetched: u64, total: u64, reqs: u64) {
+    let summary = if total > 0 {
+        format!(
+            "{} / {} ({reqs} req{})",
+            human_bytes(fetched),
+            human_bytes(total),
+            if reqs == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "{} ({reqs} req{})",
+            human_bytes(fetched),
+            if reqs == 1 { "" } else { "s" }
+        )
+    };
+    match &mut report.payload {
+        ArtifactPayload::TensorTree { metadata, .. } | ArtifactPayload::Table { metadata, .. } => {
+            metadata.insert("remote_fetched".to_string(), summary);
+        }
+        ArtifactPayload::Directory { .. } | ArtifactPayload::LfsPointer { .. } => {}
+    }
+    let fmt = report.format.clone();
+    report.next_hints.retain(|h| {
+        !h.starts_with("xpeek stats ")
+            && !(fmt.contains("parquet") && h.starts_with("xpeek slice "))
+            && !(fmt.contains("pytorch") && h.starts_with("xpeek slice "))
+            && !(fmt.contains("pickle") && h.starts_with("xpeek slice "))
+    });
+}
+
+// --- SafeTensors Remote Peek & Slice ---
+
+fn fetch_safetensors_header(
+    client: &RemoteClient,
+    url: &str,
+    initial_probe: u64,
+) -> Result<(ParsedHeader, u64), String> {
+    let initial = client.get_range_exact(url, 0, initial_probe.saturating_sub(1))?;
+    let total_size = initial.total_size.unwrap_or(initial.bytes.len() as u64);
+    if initial.bytes.len() < 8 {
+        return Err("remote safetensors file smaller than 8-byte header".to_string());
+    }
+    let header_len = u64::from_le_bytes(initial.bytes[..8].try_into().unwrap());
+    if header_len > MAX_SINGLE_HEADER_BYTES {
+        return Err(format!(
+            "remote safetensors header ({}) exceeds safety cap",
+            human_bytes(header_len)
+        ));
+    }
+    let need = 8u64.saturating_add(header_len);
+    let mut buf = initial.bytes;
+    if (buf.len() as u64) < need {
+        let rest = client.get_range_exact(url, buf.len() as u64, need - 1)?;
+        buf.extend_from_slice(&rest.bytes);
+    }
+    let parsed = parse_header(&buf)?;
+    Ok((parsed, total_size))
+}
+
+fn inspect_remote_safetensors(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let (parsed, total_size) = fetch_safetensors_header(client, url, 65_536)?;
+    let mut rep = build_report_from_header(display, total_size, parsed, opts)?;
+    attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+    Ok(rep)
+}
+
+fn sibling_url(index_url: &str, shard_filename: &str) -> String {
+    let clean = index_url.split('?').next().unwrap_or(index_url);
+    match clean.rsplit_once('/') {
+        Some((base, _)) => format!("{base}/{shard_filename}"),
+        None => shard_filename.to_string(),
+    }
+}
+
+fn inspect_remote_safetensors_index(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let raw_bytes = client.get_small_bytes(url, 8 * 1024 * 1024)?;
+    let raw = std::str::from_utf8(&raw_bytes)
+        .map_err(|e| format!("invalid UTF-8 in remote safetensors index: {e}"))?;
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid remote index JSON: {e}"))?;
+    let Some(weight_map) = val.get("weight_map").and_then(|v| v.as_object()) else {
+        return Err("missing weight_map in remote safetensors index".to_string());
+    };
+
+    let mut unique_shards: BTreeSet<String> = BTreeSet::new();
+    for v in weight_map.values() {
+        if let Some(s) = v.as_str() {
+            unique_shards.insert(s.to_string());
+        }
+    }
+    let shard_list: Vec<String> = unique_shards.into_iter().collect();
+
+    if shard_list.is_empty() || shard_list.len() > MAX_SHARDS_CONCURRENT_PEEK {
+        let mut rep = inspect_index_str(raw, display, opts)?;
+        let sz = rep.size_bytes;
+        attach_remote_meta(&mut rep, client.fetched(), sz, client.req_count());
+        return Ok(rep);
+    }
+
+    let mut all_tensors: Vec<RawTensorMeta> = Vec::new();
+    let mut combined_meta: BTreeMap<String, String> = BTreeMap::new();
+    let mut total_model_bytes = 0u64;
+    let mut failed_any = false;
+
+    for chunk in shard_list.chunks(SHARD_BATCH_SIZE) {
+        let batch_res: Vec<Result<(ParsedHeader, u64), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|shard| {
+                    let shard_url = sibling_url(url, shard);
+                    s.spawn(move || fetch_safetensors_header(client, &shard_url, 16_384))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("shard peek thread panicked".to_string()))
+                })
+                .collect()
+        });
+
+        for res in batch_res {
+            match res {
+                Ok((parsed, sz)) => {
+                    total_model_bytes = total_model_bytes.saturating_add(sz);
+                    for (k, v) in parsed.metadata {
+                        combined_meta.entry(k).or_insert(v);
+                    }
+                    all_tensors.extend(parsed.tensors);
+                }
+                Err(_) => {
+                    failed_any = true;
+                    break;
+                }
+            }
+        }
+        if failed_any {
+            break;
+        }
+    }
+
+    if failed_any || all_tensors.is_empty() {
+        let mut rep = inspect_index_str(raw, display, opts)?;
+        let sz = rep.size_bytes;
+        attach_remote_meta(&mut rep, client.fetched(), sz, client.req_count());
+        return Ok(rep);
+    }
+
+    all_tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    combined_meta.insert("shards".to_string(), shard_list.len().to_string());
+    let merged = ParsedHeader {
+        data_offset: 0,
+        metadata: combined_meta,
+        tensors: all_tensors,
+    };
+    let mut rep = build_report_from_header(
+        display,
+        total_model_bytes,
+        merged,
+        &InspectOptions {
+            verify_integrity: false,
+            ..opts.clone()
+        },
+    )?;
+    rep.format = format!("safetensors ({} shards)", shard_list.len());
+    rep.next_hints = vec![format!("xpeek {display} --group")];
+    attach_remote_meta(
+        &mut rep,
+        client.fetched(),
+        total_model_bytes,
+        client.req_count(),
+    );
+    Ok(rep)
+}
+
+fn slice_remote_safetensors(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    selector: Option<&str>,
+    head: usize,
+) -> Result<String, String> {
+    let (parsed, total_size) = fetch_safetensors_header(client, url, 65_536)?;
+    let target = match selector {
+        Some(sel) => parsed
+            .tensors
+            .iter()
+            .find(|t| t.name == sel)
+            .ok_or_else(|| format!("tensor '{sel}' not found in '{display}'"))?,
+        None => parsed
+            .tensors
+            .first()
+            .ok_or_else(|| "no tensors in remote safetensors file".to_string())?,
+    };
+    let elem_size = dtype_byte_size(&target.dtype)
+        .ok_or_else(|| format!("unsupported dtype '{}' for slicing", target.dtype))?;
+    let tensor_len = target.end.saturating_sub(target.start);
+    let want_bytes = head.saturating_mul(elem_size).min(tensor_len);
+    if want_bytes == 0 {
+        return Ok(format!(
+            "{} ({}, {:?}) first 0 values:\n[]",
+            target.name, target.dtype, target.shape
+        ));
+    }
+    let abs_start = (parsed.data_offset as u64)
+        .checked_add(target.start as u64)
+        .ok_or_else(|| "tensor offset overflow".to_string())?;
+    let abs_end = abs_start
+        .checked_add(want_bytes as u64 - 1)
+        .ok_or_else(|| "tensor end offset overflow".to_string())?;
+    if total_size > 0 && abs_end >= total_size {
+        return Err(format!(
+            "tensor '{}' data_offsets out of bounds for remote file ({})",
+            target.name,
+            human_bytes(total_size)
+        ));
+    }
+    let chunk = client.get_range_exact(url, abs_start, abs_end)?;
+    let vals = decode_values_from_raw_bytes(&chunk.bytes, &target.dtype, false, head)
+        .ok_or_else(|| format!("unsupported dtype '{}' for slicing", target.dtype))?;
+    let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
+    Ok(format!(
+        "{} ({}, {:?}) first {} values ({} fetched / {}):\n[{}]",
+        target.name,
+        target.dtype,
+        target.shape,
+        vals.len(),
+        human_bytes(client.fetched()),
+        human_bytes(total_size),
+        formatted.join(", ")
+    ))
+}
+
+// --- GGUF Remote Peek ---
+
+fn fetch_gguf_header_prefix(client: &RemoteClient, url: &str) -> Result<(Vec<u8>, u64), String> {
+    let mut buf = Vec::new();
+    let mut total_size = 0u64;
+    let windows: &[u64] = &[512 * 1024, 8 * 1024 * 1024, MAX_SINGLE_HEADER_BYTES];
+    for &target_end in windows {
+        let start = buf.len() as u64;
+        if total_size > 0 && start >= total_size {
+            break;
+        }
+        let budget_left = client.remaining_budget()?;
+        let capped_target = target_end.min(start.saturating_add(budget_left));
+        let end = if total_size > 0 {
+            capped_target.min(total_size).saturating_sub(1)
+        } else {
+            capped_target.saturating_sub(1)
+        };
+        if end < start {
+            break;
+        }
+        let chunk = client.get_range_exact(url, start, end)?;
+        if let Some(t) = chunk.total_size {
+            total_size = t;
+        }
+        if chunk.bytes.is_empty() {
+            break;
+        }
+        buf.extend_from_slice(&chunk.bytes);
+        if total_size == 0 {
+            total_size = buf.len() as u64;
+        }
+        // Probe if header is complete now.
+        match load_gguf_diff_bytes(&buf) {
+            Ok(_) => return Ok((buf, total_size)),
+            Err(e) if e.contains("unexpected EOF") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((buf, total_size))
+}
+
+fn inspect_remote_gguf(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let (buf, total_size) = fetch_gguf_header_prefix(client, url)?;
+    let mut rep = inspect_gguf_bytes(&buf, display, total_size, opts)?;
+    attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+    Ok(rep)
+}
+
+// --- Parquet Remote Footer Peek ---
+
+fn inspect_remote_parquet(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let tail = client.get_suffix(url, 65_536)?;
+    let total_size = tail.total_size.unwrap_or(tail.bytes.len() as u64);
+    if tail.bytes.len() < 12 {
+        return Err("remote parquet file smaller than 12-byte PAR1 header/footer".to_string());
+    }
+    let n = tail.bytes.len();
+    if &tail.bytes[n - 4..] != b"PAR1" {
+        return Err("invalid remote parquet file: missing trailing PAR1 magic".to_string());
+    }
+    let footer_len = u32::from_le_bytes(tail.bytes[n - 8..n - 4].try_into().unwrap()) as u64;
+    if footer_len == 0 || footer_len > MAX_SINGLE_HEADER_BYTES {
+        return Err(format!(
+            "invalid remote parquet footer length ({})",
+            human_bytes(footer_len)
+        ));
+    }
+    let needed = footer_len + 8;
+    let footer_buf: Vec<u8> = if (n as u64) >= needed {
+        let start = n - (needed as usize);
+        tail.bytes[start..n - 8].to_vec()
+    } else {
+        if total_size < needed {
+            return Err("remote parquet footer length exceeds file size".to_string());
+        }
+        let start = total_size - needed;
+        let end = total_size - 9;
+        client.get_range_exact(url, start, end)?.bytes
+    };
+    let mut rep = inspect_parquet_footer_bytes(&footer_buf, display, total_size, opts)?;
+    attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+    Ok(rep)
+}
+
+// --- NumPy Remote Peek & Slice ---
+
+fn inspect_remote_npy(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let initial = client.get_range_exact(url, 0, 4095)?;
+    let total_size = initial.total_size.unwrap_or(initial.bytes.len() as u64);
+    let mut buf = initial.bytes;
+    if parse_npy_header(&buf).is_err() && total_size > buf.len() as u64 {
+        let extra_end = (65_535u64).min(total_size - 1);
+        if extra_end >= buf.len() as u64 {
+            let rest = client.get_range_exact(url, buf.len() as u64, extra_end)?;
+            buf.extend_from_slice(&rest.bytes);
+        }
+    }
+    let mut rep = inspect_npy_header_bytes(&buf, display, total_size, opts)?;
+    attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+    Ok(rep)
+}
+
+fn slice_remote_npy(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    head: usize,
+) -> Result<String, String> {
+    let initial = client.get_range_exact(url, 0, 4095)?;
+    let total_size = initial.total_size.unwrap_or(initial.bytes.len() as u64);
+    let hdr = parse_npy_header(&initial.bytes)?;
+    let elem_size = dtype_byte_size(&hdr.dtype)
+        .ok_or_else(|| format!("unsupported dtype '{}' for slicing", hdr.dtype))?;
+    let want_bytes = head.saturating_mul(elem_size) as u64;
+    let data_start = hdr.data_offset as u64;
+    let payload_end = data_start.saturating_add(want_bytes).min(total_size);
+    let slice_bytes = if payload_end <= initial.bytes.len() as u64 {
+        initial.bytes[hdr.data_offset..payload_end as usize].to_vec()
+    } else if payload_end > data_start {
+        client
+            .get_range_exact(url, data_start, payload_end - 1)?
+            .bytes
+    } else {
+        Vec::new()
+    };
+    let vals = decode_values_from_raw_bytes(&slice_bytes, &hdr.dtype, hdr.big_endian, head)
+        .ok_or_else(|| format!("unsupported dtype '{}' for slicing", hdr.dtype))?;
+    let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
+    Ok(format!(
+        "{display} ({}, {:?}) first {} values ({} fetched / {}):\n[{}]",
+        hdr.dtype,
+        hdr.shape,
+        vals.len(),
+        human_bytes(client.fetched()),
+        human_bytes(total_size),
+        formatted.join(", ")
+    ))
+}
+
+// --- Remote PyTorch ZIP / ZIP64 Pickle Security Audit & Inspect ---
+
+struct ZipCdEntry {
+    name: String,
+    compression_method: u16,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+}
+
+fn read_u16_le(b: &[u8], off: usize) -> Result<u16, String> {
+    let slice = b
+        .get(off..off + 2)
+        .ok_or_else(|| "truncated ZIP header".to_string())?;
+    Ok(u16::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn read_u32_le(b: &[u8], off: usize) -> Result<u32, String> {
+    let slice = b
+        .get(off..off + 4)
+        .ok_or_else(|| "truncated ZIP header".to_string())?;
+    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn read_u64_le(b: &[u8], off: usize) -> Result<u64, String> {
+    let slice = b
+        .get(off..off + 8)
+        .ok_or_else(|| "truncated ZIP64 header".to_string())?;
+    Ok(u64::from_le_bytes(slice.try_into().unwrap()))
+}
+
+fn find_zip_eocd(tail: &[u8]) -> Option<usize> {
+    if tail.len() < 22 {
+        return None;
+    }
+    let max_start = tail.len() - 22;
+    for i in (0..=max_start).rev() {
+        if &tail[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            if i + 22 + comment_len == tail.len() {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn parse_zip_central_directory(cd: &[u8]) -> Result<Vec<ZipCdEntry>, String> {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos + 46 <= cd.len() {
+        if &cd[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let compression_method = read_u16_le(cd, pos + 10)?;
+        let mut compressed_size = read_u32_le(cd, pos + 20)? as u64;
+        let mut uncompressed_size = read_u32_le(cd, pos + 24)? as u64;
+        let name_len = read_u16_le(cd, pos + 28)? as usize;
+        let extra_len = read_u16_le(cd, pos + 30)? as usize;
+        let comment_len = read_u16_le(cd, pos + 32)? as usize;
+        let mut local_header_offset = read_u32_le(cd, pos + 42)? as u64;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        let extra_end = name_end + extra_len;
+        let next_pos = extra_end + comment_len;
+        if next_pos > cd.len() {
+            return Err("truncated ZIP central directory entry".to_string());
+        }
+        let name = String::from_utf8_lossy(&cd[name_start..name_end]).into_owned();
+
+        // Parse ZIP64 extended information extra field (header ID 0x0001) when needed.
+        if compressed_size == 0xFFFF_FFFF
+            || uncompressed_size == 0xFFFF_FFFF
+            || local_header_offset == 0xFFFF_FFFF
+        {
+            let mut ep = name_end;
+            while ep + 4 <= extra_end {
+                let tag = read_u16_le(cd, ep)?;
+                let sz = read_u16_le(cd, ep + 2)? as usize;
+                let data_start = ep + 4;
+                let data_end = data_start.saturating_add(sz).min(extra_end);
+                if tag == 0x0001 {
+                    let mut p = data_start;
+                    if uncompressed_size == 0xFFFF_FFFF && p + 8 <= data_end {
+                        uncompressed_size = read_u64_le(cd, p)?;
+                        p += 8;
+                    }
+                    if compressed_size == 0xFFFF_FFFF && p + 8 <= data_end {
+                        compressed_size = read_u64_le(cd, p)?;
+                        p += 8;
+                    }
+                    if local_header_offset == 0xFFFF_FFFF && p + 8 <= data_end {
+                        local_header_offset = read_u64_le(cd, p)?;
+                    }
+                    break;
+                }
+                ep = data_end;
+            }
+        }
+
+        entries.push(ZipCdEntry {
+            name,
+            compression_method,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        });
+        pos = next_pos;
+        if entries.len() >= 100_000 {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+fn fetch_legacy_pytorch_pickle_prefix(
+    client: &RemoteClient,
+    url: &str,
+    known_total: u64,
+) -> Result<(Vec<u8>, &'static str, u64), String> {
+    let mut buf = Vec::new();
+    let mut total_size = known_total;
+    let windows: &[u64] = &[
+        256 * 1024,
+        1024 * 1024,
+        4 * 1024 * 1024,
+        MAX_SINGLE_HEADER_BYTES,
+    ];
+    for &target_end in windows {
+        let start = buf.len() as u64;
+        if total_size > 0 && start >= total_size {
+            break;
+        }
+        let budget_left = client.remaining_budget()?;
+        let capped_target = target_end.min(start.saturating_add(budget_left));
+        let end = if total_size > 0 {
+            capped_target.min(total_size).saturating_sub(1)
+        } else {
+            capped_target.saturating_sub(1)
+        };
+        if end < start {
+            break;
+        }
+        let chunk = client.get_range_exact(url, start, end)?;
+        if let Some(t) = chunk.total_size {
+            total_size = t;
+        }
+        if chunk.bytes.is_empty() {
+            break;
+        }
+        buf.extend_from_slice(&chunk.bytes);
+        if buf.len() < 2 || buf[0] != 0x80 || !(2..=5).contains(&buf[1]) {
+            return Err(
+                "remote PyTorch file is neither a ZIP archive nor a recognized pickle stream"
+                    .to_string(),
+            );
+        }
+        let at_eof = total_size > 0 && (buf.len() as u64) >= total_size;
+        if is_complete_pickle_prefix(&buf, at_eof) {
+            return Ok((buf, "pickle", total_size));
+        }
+    }
+    Err(format!(
+        "remote legacy pickle stream exceeds {} safety cap; download locally to inspect",
+        human_bytes(MAX_SINGLE_HEADER_BYTES)
+    ))
+}
+
+fn fetch_remote_pytorch_pickle(
+    client: &RemoteClient,
+    url: &str,
+) -> Result<(Vec<u8>, &'static str, u64), String> {
+    let tail = client.get_suffix(url, 65_557)?;
+    let total_size = tail.total_size.unwrap_or(tail.bytes.len() as u64);
+
+    let Some(eocd_pos) = find_zip_eocd(&tail.bytes) else {
+        // Small raw pickle fetched completely in the suffix request.
+        if tail.start == 0
+            && tail.bytes.len() >= 2
+            && tail.bytes[0] == 0x80
+            && (2..=5).contains(&tail.bytes[1])
+        {
+            return Ok((tail.bytes, "pickle", total_size));
+        }
+        // Legacy pre-ZIP PyTorch checkpoints store pickle streams at byte 0 before raw tensor data.
+        return fetch_legacy_pytorch_pickle_prefix(client, url, total_size);
+    };
+
+    let mut cd_size = read_u32_le(&tail.bytes, eocd_pos + 12)? as u64;
+    let mut cd_offset = read_u32_le(&tail.bytes, eocd_pos + 16)? as u64;
+
+    // Support ZIP64 checkpoints (>4 GB) via ZIP64 EOCD locator immediately preceding EOCD.
+    if (cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF) && eocd_pos >= 20 {
+        let loc_pos = eocd_pos - 20;
+        if &tail.bytes[loc_pos..loc_pos + 4] == b"PK\x06\x07" {
+            let z64_off = read_u64_le(&tail.bytes, loc_pos + 8)?;
+            let z64_bytes = if z64_off >= tail.start
+                && ((z64_off - tail.start) as usize) + 56 <= tail.bytes.len()
+            {
+                let rel = (z64_off - tail.start) as usize;
+                tail.bytes[rel..rel + 56].to_vec()
+            } else {
+                client.get_range_exact(url, z64_off, z64_off + 55)?.bytes
+            };
+            if z64_bytes.len() >= 56 && &z64_bytes[..4] == b"PK\x06\x06" {
+                cd_size = read_u64_le(&z64_bytes, 40)?;
+                cd_offset = read_u64_le(&z64_bytes, 48)?;
+            }
+        }
+    }
+
+    if cd_size == 0 || cd_size > MAX_SINGLE_HEADER_BYTES {
+        return Err(format!(
+            "remote PyTorch ZIP central directory ({}) exceeds safety cap",
+            human_bytes(cd_size)
+        ));
+    }
+
+    let cd_bytes: Vec<u8> = if cd_offset >= tail.start
+        && cd_offset
+            .checked_add(cd_size)
+            .map(|end| end <= tail.start + tail.bytes.len() as u64)
+            .unwrap_or(false)
+    {
+        let rel = (cd_offset - tail.start) as usize;
+        tail.bytes[rel..rel + cd_size as usize].to_vec()
+    } else {
+        client
+            .get_range_exact(url, cd_offset, cd_offset + cd_size - 1)?
+            .bytes
+    };
+
+    let entries = parse_zip_central_directory(&cd_bytes)?;
+    let pkl_entry = entries
+        .iter()
+        .find(|e| e.name == "data.pkl" || e.name.ends_with("/data.pkl"))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.name.to_ascii_lowercase().ends_with(".pkl"))
+        })
+        .ok_or_else(|| {
+            "remote ZIP archive does not contain a PyTorch data.pkl entry".to_string()
+        })?;
+
+    if pkl_entry.compressed_size > MAX_SINGLE_HEADER_BYTES
+        || pkl_entry.uncompressed_size > MAX_SINGLE_HEADER_BYTES
+    {
+        return Err(format!(
+            "remote {} ({}) exceeds safety cap",
+            pkl_entry.name,
+            human_bytes(pkl_entry.uncompressed_size)
+        ));
+    }
+
+    // Fetch local file header (30 bytes + name + extra) plus exact compressed payload.
+    let local_off = pkl_entry.local_header_offset;
+    let probe_end = local_off
+        .saturating_add(30)
+        .saturating_add(pkl_entry.name.len() as u64)
+        .saturating_add(512)
+        .saturating_add(pkl_entry.compressed_size)
+        .min(total_size.saturating_sub(1));
+    let mut local_chunk = client.get_range_exact(url, local_off, probe_end)?.bytes;
+    if local_chunk.len() < 30 || &local_chunk[..4] != b"PK\x03\x04" {
+        return Err("invalid ZIP local file header for remote data.pkl".to_string());
+    }
+    let lf_name_len = read_u16_le(&local_chunk, 26)? as usize;
+    let lf_extra_len = read_u16_le(&local_chunk, 28)? as usize;
+    let payload_rel_start = 30 + lf_name_len + lf_extra_len;
+    let payload_rel_end = payload_rel_start + pkl_entry.compressed_size as usize;
+
+    if payload_rel_end > local_chunk.len() {
+        let missing_start = local_off + local_chunk.len() as u64;
+        let missing_end = local_off + payload_rel_end as u64 - 1;
+        let more = client.get_range_exact(url, missing_start, missing_end)?;
+        local_chunk.extend_from_slice(&more.bytes);
+    }
+    if payload_rel_end > local_chunk.len() {
+        return Err("truncated remote data.pkl payload".to_string());
+    }
+    let raw_payload = &local_chunk[payload_rel_start..payload_rel_end];
+
+    let pkl_bytes = match pkl_entry.compression_method {
+        0 => raw_payload.to_vec(),
+        8 => {
+            let dec = DeflateDecoder::new(raw_payload);
+            let mut out =
+                Vec::with_capacity(pkl_entry.uncompressed_size.min(4 * 1024 * 1024) as usize);
+            dec.take(MAX_SINGLE_HEADER_BYTES + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("failed to decompress remote data.pkl: {e}"))?;
+            if out.len() as u64 > MAX_SINGLE_HEADER_BYTES {
+                return Err("decompressed remote data.pkl exceeds safety cap".to_string());
+            }
+            out
+        }
+        other => {
+            return Err(format!(
+                "unsupported ZIP compression method {other} for remote data.pkl"
+            ));
+        }
+    };
+
+    Ok((pkl_bytes, "pytorch-zip", total_size))
+}
+
+fn inspect_remote_pytorch(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let (pkl_bytes, prefix, total_size) = fetch_remote_pytorch_pickle(client, url)?;
+    let mut rep = inspect_pickle_bytes(&pkl_bytes, display, prefix, total_size, opts)?;
+    attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+    Ok(rep)
+}
+
+// --- Hugging Face Repo Smart Discovery ---
+
+struct HfTreeFile {
+    path: String,
+    size: u64,
+    kind: RemoteKind,
+}
+
+fn list_hf_tree(
+    client: &RemoteClient,
+    repo_id: &str,
+    revision: &str,
+    is_dataset: bool,
+    subpath: Option<&str>,
+) -> Result<Vec<HfTreeFile>, String> {
+    let endpoint = hf_endpoint();
+    let kind_seg = if is_dataset { "datasets" } else { "models" };
+    let api_url = match subpath {
+        Some(sub) => format!(
+            "{endpoint}/api/{kind_seg}/{repo_id}/tree/{revision}/{}?recursive=true",
+            sub.trim_matches('/')
+        ),
+        None if is_dataset => {
+            format!("{endpoint}/api/{kind_seg}/{repo_id}/tree/{revision}?recursive=true")
+        }
+        None => format!("{endpoint}/api/{kind_seg}/{repo_id}/tree/{revision}"),
+    };
+
+    let bytes = client.get_small_bytes(&api_url, 4 * 1024 * 1024)?;
+    let items: Vec<Value> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("failed parsing Hugging Face tree API response: {e}"))?;
+
+    let mut files = Vec::new();
+    for item in items {
+        if item.get("type").and_then(|v| v.as_str()) != Some("file") {
+            continue;
+        }
+        let Some(path) = item.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(kind) = infer_kind_from_url(path) else {
+            continue;
+        };
+        let size = item
+            .get("lfs")
+            .and_then(|l| l.get("size"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| item.get("size").and_then(|v| v.as_u64()))
+            .unwrap_or(0);
+        files.push(HfTreeFile {
+            path: path.to_string(),
+            size,
+            kind,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn kind_label(k: RemoteKind) -> &'static str {
+    match k {
+        RemoteKind::Safetensors => "safetensors",
+        RemoteKind::SafetensorsIndex => "safetensors-index",
+        RemoteKind::Gguf => "gguf",
+        RemoteKind::PyTorch => "pytorch",
+        RemoteKind::Parquet => "parquet",
+        RemoteKind::Npy => "npy",
+    }
+}
+
+fn inspect_hf_repo(
+    client: &RemoteClient,
+    repo_id: &str,
+    revision: &str,
+    is_dataset: bool,
+    subpath: Option<&str>,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let files = list_hf_tree(client, repo_id, revision, is_dataset, subpath)?;
+    if files.is_empty() {
+        return Err(format!(
+            "no supported model or dataset files found in '{display}'"
+        ));
+    }
+
+    let endpoint = hf_endpoint();
+    // Auto-inspect when the repo clearly has a primary model index or single artifact.
+    if let Some(idx) = files
+        .iter()
+        .find(|f| f.kind == RemoteKind::SafetensorsIndex)
+    {
+        let url = hf_resolve_url(&endpoint, is_dataset, repo_id, revision, &idx.path);
+        return inspect_remote_safetensors_index(client, &url, display, opts);
+    }
+
+    let st_files: Vec<&HfTreeFile> = files
+        .iter()
+        .filter(|f| f.kind == RemoteKind::Safetensors)
+        .collect();
+    if st_files.len() == 1 {
+        let url = hf_resolve_url(&endpoint, is_dataset, repo_id, revision, &st_files[0].path);
+        return inspect_remote_safetensors(client, &url, display, opts);
+    }
+
+    let gguf_files: Vec<&HfTreeFile> = files
+        .iter()
+        .filter(|f| f.kind == RemoteKind::Gguf)
+        .collect();
+    if gguf_files.len() == 1 {
+        let url = hf_resolve_url(
+            &endpoint,
+            is_dataset,
+            repo_id,
+            revision,
+            &gguf_files[0].path,
+        );
+        return inspect_remote_gguf(client, &url, display, opts);
+    }
+
+    let pt_files: Vec<&HfTreeFile> = files
+        .iter()
+        .filter(|f| f.kind == RemoteKind::PyTorch)
+        .collect();
+    if pt_files.len() == 1 && files.len() == 1 {
+        let url = hf_resolve_url(&endpoint, is_dataset, repo_id, revision, &pt_files[0].path);
+        return inspect_remote_pytorch(client, &url, display, opts);
+    }
+
+    let pq_files: Vec<&HfTreeFile> = files
+        .iter()
+        .filter(|f| f.kind == RemoteKind::Parquet)
+        .collect();
+    if pq_files.len() == 1 && files.len() == 1 {
+        let url = hf_resolve_url(&endpoint, is_dataset, repo_id, revision, &pq_files[0].path);
+        return inspect_remote_parquet(client, &url, display, opts);
+    }
+
+    // Multiple artifacts (e.g. GGUF quantizations or multi-shard Parquet dataset): list cleanly.
+    let total_files = files.len();
+    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+    let show = if opts.limit == 0 {
+        total_files
+    } else {
+        total_files.min(opts.limit)
+    };
+    let truncated = total_files.saturating_sub(show);
+    let entries: Vec<DirEntrySummary> = files
+        .iter()
+        .take(show)
+        .map(|f| DirEntrySummary {
+            name: f.path.clone(),
+            format: kind_label(f.kind).to_string(),
+            size_bytes: f.size,
+            summary: format!("remote {}", kind_label(f.kind)),
+            status: "OK".to_string(),
+            security: None,
+        })
+        .collect();
+
+    let base_prefix = display.trim_end_matches('/');
+    let hint = files
+        .first()
+        .map(|f| format!("xpeek {base_prefix}/{}", f.path))
+        .unwrap_or_default();
+
+    Ok(InspectReport {
+        path: display.to_string(),
+        format: if is_dataset {
+            "hf-dataset".to_string()
+        } else {
+            "hf-repo".to_string()
+        },
+        size_bytes: total_bytes,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::Directory {
+            total_files,
+            total_bytes,
+            entries,
+            truncated,
+        },
+        anomalies: Vec::new(),
+        next_hints: if hint.is_empty() {
+            Vec::new()
+        } else {
+            vec![hint]
+        },
+    })
+}
+
+// --- Public Entrypoints ---
+
+pub fn inspect_remote(target: &str, opts: &InspectOptions) -> Result<InspectReport, String> {
+    if opts.offline {
+        return Err(format!(
+            "offline mode enabled; refusing remote target '{target}'"
+        ));
+    }
+    if opts.with_stats && !opts.verify_integrity {
+        return Err(
+            "remote stats requires full weight/column downloads; use `xpeek <url>` for metadata, `xpeek check <url>` for remote security/integrity checks, or `xpeek slice <url> <tensor>` for bounded slices"
+                .to_string(),
+        );
+    }
+
+    let start = Instant::now();
+    let resolved = parse_target(target)?;
+    let client = RemoteClient::new();
+
+    let mut report = match resolved {
+        ResolvedTarget::HfRepo {
+            repo_id,
+            revision,
+            is_dataset,
+            subpath,
+            display,
+        } => inspect_hf_repo(
+            &client,
+            &repo_id,
+            &revision,
+            is_dataset,
+            subpath.as_deref(),
+            &display,
+            opts,
+        )?,
+        ResolvedTarget::File { url, display, kind } => match kind {
+            Some(RemoteKind::Safetensors) => {
+                inspect_remote_safetensors(&client, &url, &display, opts)?
+            }
+            Some(RemoteKind::SafetensorsIndex) => {
+                inspect_remote_safetensors_index(&client, &url, &display, opts)?
+            }
+            Some(RemoteKind::Gguf) => inspect_remote_gguf(&client, &url, &display, opts)?,
+            Some(RemoteKind::PyTorch) => inspect_remote_pytorch(&client, &url, &display, opts)?,
+            Some(RemoteKind::Parquet) => inspect_remote_parquet(&client, &url, &display, opts)?,
+            Some(RemoteKind::Npy) => inspect_remote_npy(&client, &url, &display, opts)?,
+            None => {
+                return Err(format!(
+                    "unsupported remote file extension for '{display}' (supported for remote range peek: .safetensors, .safetensors.index.json, .gguf, .pt, .pth, .ckpt, .bin, .pkl, .parquet, .npy)"
+                ));
+            }
+        },
+    };
+
+    report.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok(report)
+}
+
+pub fn slice_remote(
+    target: &str,
+    selector: Option<&str>,
+    head: usize,
+    offline: bool,
+) -> Result<String, String> {
+    if offline {
+        return Err(format!(
+            "offline mode enabled; refusing remote target '{target}'"
+        ));
+    }
+    let resolved = parse_target(target)?;
+    let client = RemoteClient::new();
+    match resolved {
+        ResolvedTarget::File {
+            url,
+            display,
+            kind: Some(RemoteKind::Safetensors),
+        } => slice_remote_safetensors(&client, &url, &display, selector, head),
+        ResolvedTarget::File {
+            url,
+            display,
+            kind: Some(RemoteKind::Npy),
+        } => slice_remote_npy(&client, &url, &display, head),
+        ResolvedTarget::File { display, .. } => Err(format!(
+            "remote slice is supported for .safetensors and .npy files (got '{display}')"
+        )),
+        ResolvedTarget::HfRepo { display, .. } => Err(format!(
+            "specify a concrete file to slice (e.g. {display}/model.safetensors)"
+        )),
+    }
+}
+
+pub fn load_remote_named_tensors(
+    target: &str,
+    offline: bool,
+) -> Result<(String, Vec<NamedTensorData>, String), String> {
+    if offline {
+        return Err(format!(
+            "offline mode enabled; refusing remote target '{target}'"
+        ));
+    }
+    let resolved = parse_target(target)?;
+    let client = RemoteClient::new();
+
+    let (url, kind) = match resolved {
+        ResolvedTarget::File {
+            url, kind: Some(k), ..
+        } => (url, k),
+        ResolvedTarget::File { display, .. } => {
+            return Err(format!("unsupported remote file for diff: '{display}'"));
+        }
+        ResolvedTarget::HfRepo {
+            repo_id,
+            revision,
+            is_dataset,
+            subpath,
+            display,
+        } => {
+            let files = list_hf_tree(&client, &repo_id, &revision, is_dataset, subpath.as_deref())?;
+            let endpoint = hf_endpoint();
+            if let Some(idx) = files
+                .iter()
+                .find(|f| f.kind == RemoteKind::SafetensorsIndex)
+            {
+                (
+                    hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &idx.path),
+                    RemoteKind::SafetensorsIndex,
+                )
+            } else if let Some(st) = files.iter().find(|f| f.kind == RemoteKind::Safetensors) {
+                (
+                    hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &st.path),
+                    RemoteKind::Safetensors,
+                )
+            } else if let Some(gg) = files.iter().find(|f| f.kind == RemoteKind::Gguf) {
+                (
+                    hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &gg.path),
+                    RemoteKind::Gguf,
+                )
+            } else if let Some(pt) = files.iter().find(|f| f.kind == RemoteKind::PyTorch) {
+                (
+                    hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &pt.path),
+                    RemoteKind::PyTorch,
+                )
+            } else {
+                return Err(format!(
+                    "could not pick a single tensor artifact in '{display}'; pass the full file path"
+                ));
+            }
+        }
+    };
+
+    let (fmt, tensors) = match kind {
+        RemoteKind::Safetensors => {
+            let (parsed, _) = fetch_safetensors_header(&client, &url, 65_536)?;
+            let out = parsed
+                .tensors
+                .into_iter()
+                .map(|t| NamedTensorData {
+                    name: t.name,
+                    shape: t.shape,
+                    dtype: t.dtype,
+                    values: None,
+                })
+                .collect();
+            ("safetensors (remote)".to_string(), out)
+        }
+        RemoteKind::SafetensorsIndex => {
+            let rep = inspect_remote_safetensors_index(
+                &client,
+                &url,
+                target,
+                &InspectOptions {
+                    limit: 0,
+                    ..Default::default()
+                },
+            )?;
+            let out = match rep.payload {
+                ArtifactPayload::TensorTree { tensors, .. } => tensors
+                    .into_iter()
+                    .map(|t| NamedTensorData {
+                        name: t.name,
+                        shape: t.shape,
+                        dtype: t.dtype,
+                        values: None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            (format!("{} (remote)", rep.format), out)
+        }
+        RemoteKind::Gguf => {
+            let (buf, _) = fetch_gguf_header_prefix(&client, &url)?;
+            let (fmt, out) = load_gguf_diff_bytes(&buf)?;
+            (format!("{fmt} (remote)"), out)
+        }
+        RemoteKind::PyTorch => {
+            let (pkl_bytes, prefix, _) = fetch_remote_pytorch_pickle(&client, &url)?;
+            let (fmt, out) = load_pickle_bytes_for_diff(&pkl_bytes, prefix)?;
+            (format!("{fmt} (remote)"), out)
+        }
+        RemoteKind::Npy => {
+            let initial = client.get_range_exact(&url, 0, 4095)?;
+            let (fmt, out) = load_npy_header_for_diff(&initial.bytes)?;
+            (format!("{fmt} (remote)"), out)
+        }
+        RemoteKind::Parquet => {
+            return Err("remote Parquet diff uses table schema comparison".to_string());
+        }
+    };
+
+    let note = format!(
+        "remote schema diff fetched {} ({} req{})",
+        human_bytes(client.fetched()),
+        client.req_count(),
+        if client.req_count() == 1 { "" } else { "s" }
+    );
+    Ok((fmt, tensors, note))
+}
+
+pub fn is_remote_parquet(target: &str) -> bool {
+    matches!(infer_kind_from_url(target), Some(RemoteKind::Parquet))
+}
