@@ -1,6 +1,6 @@
 # xpeek
 
-Inspect, check, slice and diff ML weights and datasets in milliseconds without Python. Written in Rust.
+Inspect, check, slice and diff ML weights and datasets locally or over HTTP Range without Python. Written in Rust.
 
 [![ci](https://github.com/samehaisaa/xpeek/actions/workflows/ci.yml/badge.svg)](https://github.com/samehaisaa/xpeek/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/xpeek.svg)](https://crates.io/crates/xpeek)
@@ -14,7 +14,7 @@ Inspect, check, slice and diff ML weights and datasets in milliseconds without P
 ## Install
 
 ```sh
-uvx xpeek model.safetensors
+uvx xpeek hf://Qwen/Qwen2.5-72B-Instruct --group
 ```
 
 ```sh
@@ -25,6 +25,43 @@ cargo install xpeek
 ```
 
 Prebuilt binaries for Linux, macOS and Windows are attached to [GitHub Releases](https://github.com/samehaisaa/xpeek/releases).
+
+## Remote peeking
+
+Pass `hf://` or `https://` URLs to read headers over HTTP Range without downloading the weights.
+
+```text
+$ xpeek hf://Qwen/Qwen2.5-72B-Instruct --group
+hf://Qwen/Qwen2.5-72B-Instruct  safetensors (37 shards) | 135.43 GB | 963 tensors | 72.71B params | 4294.7 ms
+Dtypes:   bf16 (963, 135.43 GB)
+Remote:   681.70 KB / 135.43 GB (39 reqs)
+Meta:     format=pt  shards=37
+
+  Tensor Group                               Count Shape              Dtype          Size
+  lm_head.weight                                 1 [152064, 8192]     bf16        2.32 GB
+  model.embed_tokens.weight                      1 [152064, 8192]     bf16        2.32 GB
+  model.layers.[0..79].mlp.down_proj.weight    x80 [8192, 29568]      bf16       36.09 GB
+  ...
+```
+
+GGUF headers also report weights and FP16 KV cache VRAM at 4K, 8K and 32K context:
+
+```text
+$ xpeek hf://bartowski/Llama-3.2-3B-Instruct-GGUF/Llama-3.2-3B-Instruct-Q4_K_M.gguf --group
+hf://bartowski/Llama-3.2-3B-Instruct-GGUF/Llama-3.2-3B-Instruct-Q4_K_M.gguf  gguf v3 | 1.88 GB | 255 tensors | 3.21B params
+Dtypes:   f32 (58, 684.25 KB), q4_k (168, 1.27 GB), q6_k (29, 618.31 MB)
+Remote:   8.00 MB / 1.88 GB (2 reqs)
+VRAM:     1.87 GB weights (+448.00 MB @4K, +896.00 MB @8K, +3.50 GB @32K fp16 kv)
+```
+
+```sh
+xpeek check hf://BAAI/bge-small-en-v1.5/pytorch_model.bin
+xpeek hf://datasets/stanfordnlp/imdb/plain_text/train-00000-of-00001.parquet
+xpeek slice hf://openai-community/gpt2/model.safetensors wte.weight --head 6
+xpeek diff hf://Qwen/Qwen2.5-0.5B-Instruct hf://Qwen/Qwen2.5-1.5B-Instruct
+```
+
+Local paths don't use the network and `--offline` blocks remote URLs. Set `HF_TOKEN` for private or gated repos.
 
 ## Speed and memory
 
@@ -37,16 +74,16 @@ One command per file from cold process start on Linux WSL2 (Intel i5-10300H). Py
 
 ## Supported formats
 
-| Format | Extensions | What `xpeek` reads |
-| --- | --- | --- |
-| PyTorch | `.pt`, `.pth`, `.ckpt`, `.pkl` | Non-executing pickle v0 to v5 VM, opcode audit including nested `_load_from_bytes`, stats, slice and diff |
-| SafeTensors | `.safetensors`, `.safetensors.index.json` | Zero-copy mmap header, shard map, FP8 (`E4M3FN`, `E5M2`), BF16, F16, F32, F64 and integer stats |
-| ONNX | `.onnx` | Streaming Protobuf wire reader skipping weight payloads, op histogram, graph signatures, external sidecars |
-| Parquet | `.parquet`, `.pq` | Thrift footer metadata, Zstd, Snappy, Gzip and LZ4 projected stats, fixed-size float embedding zero-norm checks |
-| Arrow IPC | `.arrow`, `.ipc`, `.feather`, `.arrows` | Arrow IPC File and Stream formats including Hugging Face datasets shards |
-| NumPy | `.npy`, `.npz` | v1 to v3 array headers and streaming `.npz` member peek without full decompression |
-| GGUF | `.gguf` | v1 to v3 header metadata, quantization types and tensor byte totals |
-| Text tables | `.csv`, `.tsv`, `.jsonl`, `.ndjson` | Streaming type inference, bounded row preview, nulls, NaN/Inf checks and sparklines |
+| Format | Extensions | What `xpeek` reads | Remote Range |
+| --- | --- | --- | --- |
+| PyTorch | `.pt`, `.pth`, `.ckpt`, `.bin`, `.pkl` | Non-executing pickle v0 to v5 VM, opcode audit including nested `_load_from_bytes`, stats, slice and diff | Yes (ZIP/ZIP64 and legacy `.bin`) |
+| SafeTensors | `.safetensors`, `.safetensors.index.json` | Zero-copy mmap header, shard map, FP8 (`E4M3FN`, `E5M2`), BF16, F16, F32, F64 and integer stats | Yes (single, sharded, slice, diff) |
+| GGUF | `.gguf` | v1 to v3 header metadata, quantization types, tensor byte totals and FP16 KV cache VRAM math | Yes |
+| Parquet | `.parquet`, `.pq` | Thrift footer metadata, Zstd, Snappy, Gzip and LZ4 projected stats, fixed-size float embedding zero-norm checks | Yes (footer and diff) |
+| NumPy | `.npy`, `.npz` | v1 to v3 array headers and streaming `.npz` member peek without full decompression | `.npy` (inspect, slice, diff) |
+| ONNX | `.onnx` | Streaming Protobuf wire reader skipping weight payloads, op histogram, graph signatures, external sidecars | Local |
+| Arrow IPC | `.arrow`, `.ipc`, `.feather`, `.arrows` | Arrow IPC File and Stream formats including Hugging Face datasets shards | Local |
+| Text tables | `.csv`, `.tsv`, `.jsonl`, `.ndjson` | Streaming type inference, bounded row preview, nulls, NaN/Inf checks and sparklines | Local |
 
 Git LFS pointers are detected automatically and resolved from `.git/lfs/objects/` when present locally.
 
