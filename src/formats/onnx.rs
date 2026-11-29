@@ -5,24 +5,25 @@ use crate::stats::{
     stats_from_raw_bytes, StatsAccumulator,
 };
 use globset::Glob;
-use memmap2::Mmap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_PROTO_ITEMS: usize = 2_000_000;
 const MAX_TENSOR_DIMS: usize = 64;
+const MAX_SMALL_MSG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TENSOR_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 enum TensorDataSource {
-    RawMmap {
-        offset: usize,
-        len: usize,
+    RawFile {
+        offset: u64,
+        len: u64,
     },
     InlineTyped {
-        proto_offset: usize,
-        proto_len: usize,
+        proto_offset: u64,
+        proto_len: u64,
     },
     External {
         location: String,
@@ -66,19 +67,15 @@ struct ParsedOnnxModel {
     tensors: Vec<ParsedOnnxTensor>,
 }
 
+/// Slice-backed wire reader for small metadata submessages and inline typed payloads.
 struct WireReader<'a> {
     buf: &'a [u8],
     pos: usize,
-    base_offset: usize,
 }
 
 impl<'a> WireReader<'a> {
-    fn new(buf: &'a [u8], base_offset: usize) -> Self {
-        Self {
-            buf,
-            pos: 0,
-            base_offset,
-        }
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
     }
 
     #[inline]
@@ -120,7 +117,7 @@ impl<'a> WireReader<'a> {
     }
 
     #[inline]
-    fn read_bytes(&mut self) -> Result<(&'a [u8], usize), String> {
+    fn read_bytes(&mut self) -> Result<&'a [u8], String> {
         let len_u64 = self.read_varint()?;
         let len = usize::try_from(len_u64)
             .map_err(|_| "protobuf length exceeds platform pointer size".to_string())?;
@@ -135,15 +132,14 @@ impl<'a> WireReader<'a> {
                 self.buf.len().saturating_sub(self.pos)
             ));
         }
-        let abs_off = self.base_offset + self.pos;
         let slice = &self.buf[self.pos..end];
         self.pos = end;
-        Ok((slice, abs_off))
+        Ok(slice)
     }
 
     #[inline]
     fn read_string(&mut self) -> Result<String, String> {
-        let (bytes, _) = self.read_bytes()?;
+        let bytes = self.read_bytes()?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
@@ -199,6 +195,135 @@ impl<'a> WireReader<'a> {
     }
 }
 
+/// Streaming seek-based wire reader avoiding full-file mmap page faults on multi-GB models.
+struct StreamWire {
+    reader: BufReader<File>,
+    pos: u64,
+    file_len: u64,
+}
+
+impl StreamWire {
+    fn new(file: File, file_len: u64) -> Self {
+        Self {
+            reader: BufReader::with_capacity(8192, file),
+            pos: 0,
+            file_len,
+        }
+    }
+
+    #[inline]
+    fn read_byte(&mut self, limit: u64) -> Result<u8, String> {
+        if self.pos >= limit {
+            return Err("truncated protobuf varint".to_string());
+        }
+        let mut b = [0u8; 1];
+        self.reader
+            .read_exact(&mut b)
+            .map_err(|e| format!("onnx read error: {e}"))?;
+        self.pos += 1;
+        Ok(b[0])
+    }
+
+    #[inline]
+    fn read_varint(&mut self, limit: u64) -> Result<u64, String> {
+        let mut result = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.read_byte(limit)?;
+            if shift == 63 && (b & 0xFE) != 0 {
+                return Err("protobuf varint overflow".to_string());
+            }
+            result |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+        Err("protobuf varint exceeds 10 bytes".to_string())
+    }
+
+    #[inline]
+    fn read_tag(&mut self, limit: u64) -> Result<(u32, u8), String> {
+        let key = self.read_varint(limit)?;
+        let field = (key >> 3) as u32;
+        let wire_type = (key & 0x07) as u8;
+        if field == 0 {
+            return Err("invalid protobuf field number 0".to_string());
+        }
+        Ok((field, wire_type))
+    }
+
+    #[inline]
+    fn skip_exact(&mut self, n: u64, limit: u64) -> Result<(), String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "protobuf length overflow".to_string())?;
+        if end > limit || end > self.file_len {
+            return Err(format!(
+                "truncated protobuf length-delimited field: need {n} bytes, have {}",
+                limit.saturating_sub(self.pos)
+            ));
+        }
+        let delta = i64::try_from(n).map_err(|_| "protobuf skip length exceeds i64".to_string())?;
+        self.reader
+            .seek_relative(delta)
+            .map_err(|e| format!("onnx seek error: {e}"))?;
+        self.pos = end;
+        Ok(())
+    }
+
+    #[inline]
+    fn read_len_bounds(&mut self, limit: u64) -> Result<(u64, u64), String> {
+        let len = self.read_varint(limit)?;
+        let start = self.pos;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| "protobuf length overflow".to_string())?;
+        if end > limit || end > self.file_len {
+            return Err(format!(
+                "truncated protobuf length-delimited field: need {len} bytes, have {}",
+                limit.saturating_sub(start)
+            ));
+        }
+        Ok((start, len))
+    }
+
+    fn read_small_bytes(&mut self, limit: u64) -> Result<Vec<u8>, String> {
+        let (_, len) = self.read_len_bounds(limit)?;
+        if len > MAX_SMALL_MSG_BYTES {
+            return Err(format!("onnx metadata field exceeds cap ({len} bytes)"));
+        }
+        let mut buf = vec![0u8; len as usize];
+        self.reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("onnx read error: {e}"))?;
+        self.pos += len;
+        Ok(buf)
+    }
+
+    fn read_string(&mut self, limit: u64) -> Result<String, String> {
+        let bytes = self.read_small_bytes(limit)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn skip_field(&mut self, wire_type: u8, limit: u64) -> Result<(), String> {
+        match wire_type {
+            0 => {
+                self.read_varint(limit)?;
+                Ok(())
+            }
+            1 => self.skip_exact(8, limit),
+            2 => {
+                let (_, len) = self.read_len_bounds(limit)?;
+                self.skip_exact(len, limit)
+            }
+            5 => self.skip_exact(4, limit),
+            other => Err(format!("unsupported protobuf wire type {other}")),
+        }
+    }
+}
+
 fn onnx_dtype_name(code: i32) -> String {
     match code {
         0 => "unknown".to_string(),
@@ -230,7 +355,7 @@ fn onnx_dtype_name(code: i32) -> String {
 }
 
 fn parse_string_string_entry(bytes: &[u8]) -> Result<(String, String), String> {
-    let mut r = WireReader::new(bytes, 0);
+    let mut r = WireReader::new(bytes);
     let mut key = String::new();
     let mut val = String::new();
     while !r.is_eof() {
@@ -245,7 +370,7 @@ fn parse_string_string_entry(bytes: &[u8]) -> Result<(String, String), String> {
 }
 
 fn parse_opset_import(bytes: &[u8]) -> Result<(String, i64), String> {
-    let mut r = WireReader::new(bytes, 0);
+    let mut r = WireReader::new(bytes);
     let mut domain = String::new();
     let mut version = 0i64;
     while !r.is_eof() {
@@ -262,21 +387,20 @@ fn parse_opset_import(bytes: &[u8]) -> Result<(String, i64), String> {
     Ok((domain, version))
 }
 
-fn parse_node_op_type(bytes: &[u8]) -> Result<String, String> {
-    let mut r = WireReader::new(bytes, 0);
+fn parse_node_op_type_stream(sw: &mut StreamWire, limit: u64) -> Result<String, String> {
     let mut op_type = String::new();
-    while !r.is_eof() {
-        let (field, wt) = r.read_tag()?;
+    while sw.pos < limit {
+        let (field, wt) = sw.read_tag(limit)?;
         match (field, wt) {
-            (4, 2) => op_type = r.read_string()?,
-            _ => r.skip_field(wt)?,
+            (4, 2) => op_type = sw.read_string(limit)?,
+            _ => sw.skip_field(wt, limit)?,
         }
     }
     Ok(op_type)
 }
 
 fn parse_tensor_shape_proto(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let mut r = WireReader::new(bytes, 0);
+    let mut r = WireReader::new(bytes);
     let mut dims = Vec::new();
     while !r.is_eof() {
         let (field, wt) = r.read_tag()?;
@@ -285,8 +409,8 @@ fn parse_tensor_shape_proto(bytes: &[u8]) -> Result<Vec<String>, String> {
                 if dims.len() >= MAX_TENSOR_DIMS {
                     return Err("tensor rank exceeds safety cap".to_string());
                 }
-                let (dim_bytes, _) = r.read_bytes()?;
-                let mut dr = WireReader::new(dim_bytes, 0);
+                let dim_bytes = r.read_bytes()?;
+                let mut dr = WireReader::new(dim_bytes);
                 let mut dim_str = "?".to_string();
                 while !dr.is_eof() {
                     let (df, dwt) = dr.read_tag()?;
@@ -305,7 +429,7 @@ fn parse_tensor_shape_proto(bytes: &[u8]) -> Result<Vec<String>, String> {
 }
 
 fn parse_type_proto_tensor(bytes: &[u8]) -> Result<(String, Vec<String>), String> {
-    let mut r = WireReader::new(bytes, 0);
+    let mut r = WireReader::new(bytes);
     let mut dtype = "unknown".to_string();
     let mut dims = Vec::new();
     while !r.is_eof() {
@@ -313,7 +437,7 @@ fn parse_type_proto_tensor(bytes: &[u8]) -> Result<(String, Vec<String>), String
         match (field, wt) {
             (1, 0) => dtype = onnx_dtype_name(r.read_varint()? as i32),
             (2, 2) => {
-                let (shape_bytes, _) = r.read_bytes()?;
+                let shape_bytes = r.read_bytes()?;
                 dims = parse_tensor_shape_proto(shape_bytes)?;
             }
             _ => r.skip_field(wt)?,
@@ -323,7 +447,7 @@ fn parse_type_proto_tensor(bytes: &[u8]) -> Result<(String, Vec<String>), String
 }
 
 fn parse_value_info(bytes: &[u8]) -> Result<ValueSignature, String> {
-    let mut r = WireReader::new(bytes, 0);
+    let mut r = WireReader::new(bytes);
     let mut name = String::new();
     let mut dtype = "unknown".to_string();
     let mut dims = Vec::new();
@@ -332,13 +456,13 @@ fn parse_value_info(bytes: &[u8]) -> Result<ValueSignature, String> {
         match (field, wt) {
             (1, 2) => name = r.read_string()?,
             (2, 2) => {
-                let (type_bytes, _) = r.read_bytes()?;
-                let mut tr = WireReader::new(type_bytes, 0);
+                let type_bytes = r.read_bytes()?;
+                let mut tr = WireReader::new(type_bytes);
                 while !tr.is_eof() {
                     let (tf, twt) = tr.read_tag()?;
                     match (tf, twt) {
                         (1, 2) => {
-                            let (tensor_bytes, _) = tr.read_bytes()?;
+                            let tensor_bytes = tr.read_bytes()?;
                             let (dt, ds) = parse_type_proto_tensor(tensor_bytes)?;
                             dtype = dt;
                             dims = ds;
@@ -353,31 +477,32 @@ fn parse_value_info(bytes: &[u8]) -> Result<ValueSignature, String> {
     Ok(ValueSignature { name, dtype, dims })
 }
 
-fn parse_tensor_meta(
-    bytes: &[u8],
-    proto_offset: usize,
+fn parse_tensor_meta_stream(
+    sw: &mut StreamWire,
+    proto_offset: u64,
+    proto_len: u64,
     index: usize,
 ) -> Result<ParsedOnnxTensor, String> {
-    let mut r = WireReader::new(bytes, proto_offset);
+    let limit = proto_offset + proto_len;
     let mut dims: Vec<u64> = Vec::new();
     let mut data_type: i32 = 0;
     let mut name = String::new();
-    let mut raw_data: Option<(usize, usize)> = None;
+    let mut raw_data: Option<(u64, u64)> = None;
     let mut has_inline_typed = false;
     let mut data_location: i32 = 0;
     let mut ext_location: Option<String> = None;
     let mut ext_offset: u64 = 0;
     let mut ext_length: Option<u64> = None;
 
-    while !r.is_eof() {
-        let (field, wt) = r.read_tag()?;
+    while sw.pos < limit {
+        let (field, wt) = sw.read_tag(limit)?;
         match (field, wt) {
             // dims (unpacked varint)
             (1, 0) => {
                 if dims.len() >= MAX_TENSOR_DIMS {
                     return Err("onnx tensor rank exceeds safety cap".to_string());
                 }
-                let d = r.read_varint()? as i64;
+                let d = sw.read_varint(limit)? as i64;
                 if d < 0 {
                     return Err(format!("invalid negative onnx tensor dimension {d}"));
                 }
@@ -385,8 +510,8 @@ fn parse_tensor_meta(
             }
             // dims (packed varints)
             (1, 2) => {
-                let (packed, _) = r.read_bytes()?;
-                let mut pr = WireReader::new(packed, 0);
+                let packed = sw.read_small_bytes(limit)?;
+                let mut pr = WireReader::new(&packed);
                 while !pr.is_eof() {
                     if dims.len() >= MAX_TENSOR_DIMS {
                         return Err("onnx tensor rank exceeds safety cap".to_string());
@@ -400,9 +525,9 @@ fn parse_tensor_meta(
             }
             // data_type
             (2, 0) => {
-                data_type = r.read_varint()? as i32;
+                data_type = sw.read_varint(limit)? as i32;
             }
-            // Typed inline payload fields: skip in O(1) during L1 metadata pass.
+            // Typed inline payload fields: seek over in O(1) during L1 metadata pass.
             (4, 2)
             | (4, 5)
             | (5, 0)
@@ -414,21 +539,22 @@ fn parse_tensor_meta(
             | (11, 0)
             | (11, 2) => {
                 has_inline_typed = true;
-                r.skip_field(wt)?;
+                sw.skip_field(wt, limit)?;
             }
             // name
             (8, 2) => {
-                name = r.read_string()?;
+                name = sw.read_string(limit)?;
             }
-            // raw_data: O(1) jump over weight payload.
+            // raw_data: O(1) lseek jump over weight payload with zero page faults.
             (9, 2) => {
-                let (slice, abs_off) = r.read_bytes()?;
-                raw_data = Some((abs_off, slice.len()));
+                let (abs_off, len) = sw.read_len_bounds(limit)?;
+                sw.skip_exact(len, limit)?;
+                raw_data = Some((abs_off, len));
             }
             // external_data key/value pairs
             (13, 2) => {
-                let (kv_bytes, _) = r.read_bytes()?;
-                let (k, v) = parse_string_string_entry(kv_bytes)?;
+                let kv_bytes = sw.read_small_bytes(limit)?;
+                let (k, v) = parse_string_string_entry(&kv_bytes)?;
                 match k.as_str() {
                     "location" => ext_location = Some(v),
                     "offset" => ext_offset = v.trim().parse::<u64>().unwrap_or(0),
@@ -438,9 +564,9 @@ fn parse_tensor_meta(
             }
             // data_location (0 = DEFAULT, 1 = EXTERNAL)
             (14, 0) => {
-                data_location = r.read_varint()? as i32;
+                data_location = sw.read_varint(limit)? as i32;
             }
-            _ => r.skip_field(wt)?,
+            _ => sw.skip_field(wt, limit)?,
         }
     }
 
@@ -469,12 +595,12 @@ fn parse_tensor_meta(
             Some(loc),
         )
     } else if let Some((offset, len)) = raw_data {
-        (TensorDataSource::RawMmap { offset, len }, len as u64, None)
+        (TensorDataSource::RawFile { offset, len }, len, None)
     } else if has_inline_typed {
         (
             TensorDataSource::InlineTyped {
                 proto_offset,
-                proto_len: bytes.len(),
+                proto_len,
             },
             expected_bytes,
             None,
@@ -494,22 +620,21 @@ fn parse_tensor_meta(
     })
 }
 
-fn parse_graph_proto(
-    bytes: &[u8],
-    base_offset: usize,
+fn parse_graph_proto_stream(
+    sw: &mut StreamWire,
+    limit: u64,
     model: &mut ParsedOnnxModel,
 ) -> Result<(), String> {
-    let mut r = WireReader::new(bytes, base_offset);
-    while !r.is_eof() {
-        let (field, wt) = r.read_tag()?;
+    while sw.pos < limit {
+        let (field, wt) = sw.read_tag(limit)?;
         match (field, wt) {
             // node
             (1, 2) => {
                 if model.node_count >= MAX_PROTO_ITEMS {
                     return Err("onnx graph node count exceeds safety cap".to_string());
                 }
-                let (node_bytes, _) = r.read_bytes()?;
-                let op = parse_node_op_type(node_bytes)?;
+                let (node_start, node_len) = sw.read_len_bounds(limit)?;
+                let op = parse_node_op_type_stream(sw, node_start + node_len)?;
                 model.node_count += 1;
                 if !op.is_empty() {
                     *model.op_counts.entry(op).or_insert(0) += 1;
@@ -517,41 +642,51 @@ fn parse_graph_proto(
             }
             // graph name
             (2, 2) => {
-                model.graph_name = r.read_string()?;
+                model.graph_name = sw.read_string(limit)?;
             }
             // initializer TensorProto
             (5, 2) => {
                 if model.tensors.len() >= MAX_PROTO_ITEMS {
                     return Err("onnx initializer count exceeds safety cap".to_string());
                 }
-                let (tensor_bytes, abs_off) = r.read_bytes()?;
-                let t = parse_tensor_meta(tensor_bytes, abs_off, model.tensors.len())?;
+                let (t_start, t_len) = sw.read_len_bounds(limit)?;
+                let t = parse_tensor_meta_stream(sw, t_start, t_len, model.tensors.len())?;
                 model.tensors.push(t);
             }
             // graph inputs
             (11, 2) => {
-                let (vi_bytes, _) = r.read_bytes()?;
                 if model.inputs.len() < 1024 {
-                    model.inputs.push(parse_value_info(vi_bytes)?);
+                    let vi_bytes = sw.read_small_bytes(limit)?;
+                    model.inputs.push(parse_value_info(&vi_bytes)?);
+                } else {
+                    sw.skip_field(wt, limit)?;
                 }
             }
             // graph outputs
             (12, 2) => {
-                let (vi_bytes, _) = r.read_bytes()?;
                 if model.outputs.len() < 1024 {
-                    model.outputs.push(parse_value_info(vi_bytes)?);
+                    let vi_bytes = sw.read_small_bytes(limit)?;
+                    model.outputs.push(parse_value_info(&vi_bytes)?);
+                } else {
+                    sw.skip_field(wt, limit)?;
                 }
             }
-            _ => r.skip_field(wt)?,
+            _ => sw.skip_field(wt, limit)?,
         }
     }
     Ok(())
 }
 
-fn parse_model_proto(mmap: &[u8]) -> Result<ParsedOnnxModel, String> {
-    if mmap.is_empty() {
+fn parse_model_file(path: &Path) -> Result<(u64, ParsedOnnxModel), String> {
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    if size_bytes == 0 {
         return Err("invalid onnx file: empty file".to_string());
     }
+
     let mut model = ParsedOnnxModel {
         ir_version: None,
         producer_name: String::new(),
@@ -568,33 +703,33 @@ fn parse_model_proto(mmap: &[u8]) -> Result<ParsedOnnxModel, String> {
         tensors: Vec::new(),
     };
 
-    let mut r = WireReader::new(mmap, 0);
+    let mut sw = StreamWire::new(file, size_bytes);
     let mut saw_graph = false;
-    while !r.is_eof() {
-        let (field, wt) = r.read_tag()?;
+    while sw.pos < size_bytes {
+        let (field, wt) = sw.read_tag(size_bytes)?;
         match (field, wt) {
-            (1, 0) => model.ir_version = Some(r.read_varint()? as i64),
-            (2, 2) => model.producer_name = r.read_string()?,
-            (3, 2) => model.producer_version = r.read_string()?,
-            (4, 2) => model.domain = r.read_string()?,
-            (5, 0) => model.model_version = Some(r.read_varint()? as i64),
+            (1, 0) => model.ir_version = Some(sw.read_varint(size_bytes)? as i64),
+            (2, 2) => model.producer_name = sw.read_string(size_bytes)?,
+            (3, 2) => model.producer_version = sw.read_string(size_bytes)?,
+            (4, 2) => model.domain = sw.read_string(size_bytes)?,
+            (5, 0) => model.model_version = Some(sw.read_varint(size_bytes)? as i64),
             (7, 2) => {
                 saw_graph = true;
-                let (graph_bytes, abs_off) = r.read_bytes()?;
-                parse_graph_proto(graph_bytes, abs_off, &mut model)?;
+                let (g_start, g_len) = sw.read_len_bounds(size_bytes)?;
+                parse_graph_proto_stream(&mut sw, g_start + g_len, &mut model)?;
             }
             (8, 2) => {
-                let (opset_bytes, _) = r.read_bytes()?;
-                model.opsets.push(parse_opset_import(opset_bytes)?);
+                let opset_bytes = sw.read_small_bytes(size_bytes)?;
+                model.opsets.push(parse_opset_import(&opset_bytes)?);
             }
             (14, 2) => {
-                let (kv_bytes, _) = r.read_bytes()?;
-                let (k, v) = parse_string_string_entry(kv_bytes)?;
+                let kv_bytes = sw.read_small_bytes(size_bytes)?;
+                let (k, v) = parse_string_string_entry(&kv_bytes)?;
                 if !k.is_empty() && model.metadata_props.len() < 64 {
                     model.metadata_props.insert(k, v);
                 }
             }
-            _ => r.skip_field(wt)?,
+            _ => sw.skip_field(wt, size_bytes)?,
         }
     }
 
@@ -606,7 +741,22 @@ fn parse_model_proto(mmap: &[u8]) -> Result<ParsedOnnxModel, String> {
             return Err(format!("invalid onnx ir_version: {ir}"));
         }
     }
-    Ok(model)
+    Ok((size_bytes, model))
+}
+
+fn read_file_range(
+    file: &mut File,
+    offset: u64,
+    len: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let want = usize::try_from(len).unwrap_or(max_bytes).min(max_bytes);
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("failed to seek onnx payload: {e}"))?;
+    let mut buf = vec![0u8; want];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("failed to read onnx payload: {e}"))?;
+    Ok(buf)
 }
 
 fn decode_int32_element(raw_v: u64, dtype: &str) -> Option<f64> {
@@ -629,7 +779,7 @@ fn decode_inline_typed_values(
     dtype: &str,
     limit: usize,
 ) -> Result<Vec<f64>, String> {
-    let mut r = WireReader::new(proto_slice, 0);
+    let mut r = WireReader::new(proto_slice);
     let mut out = Vec::new();
     let capped = |v: &Vec<f64>| limit > 0 && v.len() >= limit;
 
@@ -642,7 +792,7 @@ fn decode_inline_typed_values(
                 out.push(f32::from_le_bytes(arr) as f64);
             }
             (4, 2) => {
-                let (packed, _) = r.read_bytes()?;
+                let packed = r.read_bytes()?;
                 for chunk in packed.as_chunks::<4>().0 {
                     if capped(&out) {
                         break;
@@ -658,8 +808,8 @@ fn decode_inline_typed_values(
                 }
             }
             (5, 2) => {
-                let (packed, _) = r.read_bytes()?;
-                let mut pr = WireReader::new(packed, 0);
+                let packed = r.read_bytes()?;
+                let mut pr = WireReader::new(packed);
                 while !pr.is_eof() && !capped(&out) {
                     let v = pr.read_varint()?;
                     if let Some(f) = decode_int32_element(v, dtype) {
@@ -673,8 +823,8 @@ fn decode_inline_typed_values(
                 out.push(v as f64);
             }
             (7, 2) => {
-                let (packed, _) = r.read_bytes()?;
-                let mut pr = WireReader::new(packed, 0);
+                let packed = r.read_bytes()?;
+                let mut pr = WireReader::new(packed);
                 while !pr.is_eof() && !capped(&out) {
                     let v = pr.read_varint()? as i64;
                     out.push(v as f64);
@@ -686,7 +836,7 @@ fn decode_inline_typed_values(
                 out.push(f64::from_le_bytes(arr));
             }
             (10, 2) => {
-                let (packed, _) = r.read_bytes()?;
+                let packed = r.read_bytes()?;
                 for chunk in packed.as_chunks::<8>().0 {
                     if capped(&out) {
                         break;
@@ -700,8 +850,8 @@ fn decode_inline_typed_values(
                 out.push(v as f64);
             }
             (11, 2) => {
-                let (packed, _) = r.read_bytes()?;
-                let mut pr = WireReader::new(packed, 0);
+                let packed = r.read_bytes()?;
+                let mut pr = WireReader::new(packed);
                 while !pr.is_eof() && !capped(&out) {
                     let v = pr.read_varint()?;
                     out.push(v as f64);
@@ -762,7 +912,9 @@ fn read_external_bytes(
             ext_path.display()
         ));
     }
-    let read_len = (want_len as usize).min(max_bytes);
+    let read_len = usize::try_from(want_len)
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
     f.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("failed to seek '{}': {e}", ext_path.display()))?;
     let mut buf = vec![0u8; read_len];
@@ -773,21 +925,30 @@ fn read_external_bytes(
 
 fn compute_tensor_stats(
     model_path: &Path,
-    mmap: &[u8],
+    file: &mut File,
     t: &ParsedOnnxTensor,
     max_elements: usize,
 ) -> Option<crate::ir::NumericStats> {
     match &t.source {
-        TensorDataSource::RawMmap { offset, len } => {
-            let slice = mmap.get(*offset..(*offset + *len))?;
-            stats_from_raw_bytes(slice, &t.dtype, false, max_elements)
+        TensorDataSource::RawFile { offset, len } => {
+            let elem_size = dtype_byte_size(&t.dtype)?;
+            let max_bytes = if max_elements > 0 {
+                max_elements
+                    .saturating_mul(elem_size)
+                    .min(MAX_TENSOR_READ_BYTES)
+            } else {
+                MAX_TENSOR_READ_BYTES
+            };
+            let bytes = read_file_range(file, *offset, *len, max_bytes).ok()?;
+            stats_from_raw_bytes(&bytes, &t.dtype, false, max_elements)
         }
         TensorDataSource::InlineTyped {
             proto_offset,
             proto_len,
         } => {
-            let proto_slice = mmap.get(*proto_offset..(*proto_offset + *proto_len))?;
-            let vals = decode_inline_typed_values(proto_slice, &t.dtype, max_elements).ok()?;
+            let proto_slice =
+                read_file_range(file, *proto_offset, *proto_len, MAX_TENSOR_READ_BYTES).ok()?;
+            let vals = decode_inline_typed_values(&proto_slice, &t.dtype, max_elements).ok()?;
             if vals.is_empty() {
                 return None;
             }
@@ -806,9 +967,11 @@ fn compute_tensor_stats(
             let elem_size = dtype_byte_size(&t.dtype)?;
             let expected = t.numel.saturating_mul(elem_size as u64);
             let max_bytes = if max_elements > 0 {
-                max_elements.saturating_mul(elem_size)
+                max_elements
+                    .saturating_mul(elem_size)
+                    .min(MAX_TENSOR_READ_BYTES)
             } else {
-                (expected as usize).min(64 * 1024 * 1024)
+                MAX_TENSOR_READ_BYTES
             };
             let bytes =
                 read_external_bytes(model_path, location, *offset, *length, expected, max_bytes)
@@ -821,26 +984,30 @@ fn compute_tensor_stats(
 
 fn decode_tensor_values(
     model_path: &Path,
-    mmap: &[u8],
+    file: &mut File,
     t: &ParsedOnnxTensor,
     limit: usize,
 ) -> Result<Vec<f64>, String> {
     match &t.source {
-        TensorDataSource::RawMmap { offset, len } => {
-            let slice = mmap
-                .get(*offset..(*offset + *len))
-                .ok_or_else(|| format!("tensor '{}' raw_data out of bounds", t.name))?;
-            decode_values_from_raw_bytes(slice, &t.dtype, false, limit)
+        TensorDataSource::RawFile { offset, len } => {
+            let elem_size = dtype_byte_size(&t.dtype)
+                .ok_or_else(|| format!("unsupported dtype '{}' for decoding", t.dtype))?;
+            let max_bytes = if limit > 0 {
+                limit.saturating_mul(elem_size).min(MAX_TENSOR_READ_BYTES)
+            } else {
+                MAX_TENSOR_READ_BYTES
+            };
+            let bytes = read_file_range(file, *offset, *len, max_bytes)?;
+            decode_values_from_raw_bytes(&bytes, &t.dtype, false, limit)
                 .ok_or_else(|| format!("unsupported dtype '{}' for decoding", t.dtype))
         }
         TensorDataSource::InlineTyped {
             proto_offset,
             proto_len,
         } => {
-            let proto_slice = mmap
-                .get(*proto_offset..(*proto_offset + *proto_len))
-                .ok_or_else(|| format!("tensor '{}' inline slice out of bounds", t.name))?;
-            decode_inline_typed_values(proto_slice, &t.dtype, limit)
+            let proto_slice =
+                read_file_range(file, *proto_offset, *proto_len, MAX_TENSOR_READ_BYTES)?;
+            decode_inline_typed_values(&proto_slice, &t.dtype, limit)
         }
         TensorDataSource::External {
             location,
@@ -851,9 +1018,9 @@ fn decode_tensor_values(
                 .ok_or_else(|| format!("unsupported dtype '{}' for external slicing", t.dtype))?;
             let expected = t.numel.saturating_mul(elem_size as u64);
             let max_bytes = if limit > 0 {
-                limit.saturating_mul(elem_size)
+                limit.saturating_mul(elem_size).min(MAX_TENSOR_READ_BYTES)
             } else {
-                (expected as usize).min(64 * 1024 * 1024)
+                MAX_TENSOR_READ_BYTES
             };
             let bytes =
                 read_external_bytes(model_path, location, *offset, *length, expected, max_bytes)?;
@@ -965,16 +1132,7 @@ fn build_model_metadata(model: &ParsedOnnxModel) -> BTreeMap<String, String> {
 }
 
 pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
-    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
-    let size_bytes = file
-        .metadata()
-        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
-        .len();
-    if size_bytes == 0 {
-        return Err("invalid onnx file: empty file".to_string());
-    }
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
-    let mut model = parse_model_proto(&mmap)?;
+    let (size_bytes, mut model) = parse_model_file(path)?;
 
     let metadata = build_model_metadata(&model);
     let format = match model.ir_version {
@@ -1019,13 +1177,19 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     };
     let truncated = total_matched.saturating_sub(show_count);
 
+    let mut stats_file = if opts.with_stats {
+        Some(File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?)
+    } else {
+        None
+    };
+
     let mut tensors = Vec::with_capacity(show_count);
     for t in matched.into_iter().take(show_count) {
         if opts.verify_integrity {
             verify_tensor_integrity(path, &t, &mut anomalies);
         }
-        let stats = if opts.with_stats {
-            let s = compute_tensor_stats(path, &mmap, &t, opts.max_elements);
+        let stats = if let Some(ref mut f) = stats_file {
+            let s = compute_tensor_stats(path, f, &t, opts.max_elements);
             if let Some(ref st) = s {
                 detect_numeric_anomalies(&t.name, st, &mut anomalies);
             }
@@ -1080,10 +1244,10 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
 
 fn verify_tensor_integrity(model_path: &Path, t: &ParsedOnnxTensor, anomalies: &mut Vec<Anomaly>) {
     match &t.source {
-        TensorDataSource::RawMmap { len, .. } => {
+        TensorDataSource::RawFile { len, .. } => {
             if let Some(elem_size) = dtype_byte_size(&t.dtype) {
                 let expected = t.numel.saturating_mul(elem_size as u64);
-                if (*len as u64) != expected {
+                if *len != expected {
                     anomalies.push(Anomaly {
                         severity: Severity::Error,
                         code: "size_mismatch".to_string(),
@@ -1140,16 +1304,7 @@ fn verify_tensor_integrity(model_path: &Path, t: &ParsedOnnxTensor, anomalies: &
 }
 
 pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<String, String> {
-    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
-    let size_bytes = file
-        .metadata()
-        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
-        .len();
-    if size_bytes == 0 {
-        return Err("invalid onnx file: empty file".to_string());
-    }
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
-    let mut model = parse_model_proto(&mmap)?;
+    let (_, mut model) = parse_model_file(path)?;
     model.tensors.sort_by(|a, b| a.name.cmp(&b.name));
 
     let target = match selector {
@@ -1163,7 +1318,9 @@ pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<
             .first()
             .ok_or_else(|| "no initializer tensors in onnx file".to_string())?,
     };
-    let vals = decode_tensor_values(path, &mmap, target, head)?;
+    let mut file =
+        File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let vals = decode_tensor_values(path, &mut file, target, head)?;
     let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
     Ok(format!(
         "{} ({}, {:?}) first {} values:\n[{}]",
@@ -1179,21 +1336,14 @@ pub fn load_for_diff(
     path: &Path,
     max_elements: usize,
 ) -> Result<(String, Vec<NamedTensorData>), String> {
-    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
-    let size_bytes = file
-        .metadata()
-        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
-        .len();
-    if size_bytes == 0 {
-        return Err("invalid onnx file: empty file".to_string());
-    }
-    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
-    let mut model = parse_model_proto(&mmap)?;
+    let (_, mut model) = parse_model_file(path)?;
     model.tensors.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let mut file =
+        File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let mut out = Vec::with_capacity(model.tensors.len());
     for t in model.tensors {
-        let values = decode_tensor_values(path, &mmap, &t, max_elements).ok();
+        let values = decode_tensor_values(path, &mut file, &t, max_elements).ok();
         out.push(NamedTensorData {
             name: t.name,
             shape: t.shape,

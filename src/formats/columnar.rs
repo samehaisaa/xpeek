@@ -474,7 +474,16 @@ pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectRepo
         let rg = meta.row_group(rg_idx);
         for c_idx in 0..rg.num_columns() {
             let col = rg.column(c_idx);
-            let cname = format!("{:?}", col.compression()).to_ascii_lowercase();
+            let cname = match col.compression() {
+                parquet::basic::Compression::UNCOMPRESSED => "uncompressed",
+                parquet::basic::Compression::SNAPPY => "snappy",
+                parquet::basic::Compression::GZIP(_) => "gzip",
+                parquet::basic::Compression::LZO => "lzo",
+                parquet::basic::Compression::BROTLI(_) => "brotli",
+                parquet::basic::Compression::LZ4 | parquet::basic::Compression::LZ4_RAW => "lz4",
+                parquet::basic::Compression::ZSTD(_) => "zstd",
+            }
+            .to_string();
             codecs.insert(cname);
             total_uncompressed =
                 total_uncompressed.saturating_add(col.uncompressed_size().max(0) as u64);

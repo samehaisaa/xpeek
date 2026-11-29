@@ -195,7 +195,9 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
                 let _ = writeln!(out, "{}     {}", st.dim("Meta:"), pairs.join("  "));
             }
             let has_stats = tensors.iter().any(|t| t.stats.is_some());
-            if opts.group && !has_stats {
+            if tensors.is_empty() {
+                // Skip empty tensor table header (e.g. raw or poisoned pickle with no tensors).
+            } else if opts.group && !has_stats {
                 let groups = collapse_tensor_groups(tensors);
                 let total_groups = groups.len();
                 let show = if opts.limit > 0 {
@@ -542,7 +544,9 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
                 }
             }
             let has_stats = tensors.iter().any(|t| t.stats.is_some());
-            if opts.group && !has_stats {
+            if tensors.is_empty() {
+                // Skip empty tensor table header (e.g. raw or poisoned pickle with no tensors).
+            } else if opts.group && !has_stats {
                 let groups = collapse_tensor_groups(tensors);
                 let show = if opts.limit > 0 {
                     groups.len().min(opts.limit)
