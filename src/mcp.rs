@@ -1,5 +1,5 @@
-use crate::diff::{diff_paths, DiffOptions};
-use crate::formats::{inspect_path, slice_tensor_or_table_with_opts, InspectOptions};
+use crate::diff::{diff_paths, DiffOptions, DiffSort};
+use crate::formats::{inspect_path, slice_tensor_or_table_with_budget, InspectOptions};
 use crate::render::{render_diff_with_opts, render_inspect_with_opts, OutputMode, RenderOptions};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -11,15 +11,16 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "xpeek_inspect",
-            "description": "Fast header/mmap or remote HTTP Range (hf://, https://) metadata inspection of ML and data files or directories (.parquet, .arrow, .safetensors, .pt/.pth/.pkl, .onnx, .npy/.npz, .gguf, .csv/.tsv/.jsonl) without Python or executing pickle code.",
+            "description": "Fast header/mmap or remote HTTP Range (hf://, https://, s3://, gs://) metadata inspection of ML and data files or directories (.parquet, .arrow, .safetensors, .pt/.pth/.pkl, .onnx, .npy/.npz, .gguf, .csv/.tsv/.jsonl) with architecture, MoE, MLA, VRAM and LoRA summaries without Python or executing pickle code.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Local file/directory path or remote URI (hf://org/repo, https://...)" },
+                    "path": { "type": "string", "description": "Local file/directory path or remote URI (hf://org/repo, https://..., s3://..., gs://...)" },
                     "filter": { "type": "string", "description": "Optional glob filter for tensor, column, or file names" },
                     "group": { "type": "boolean", "description": "Collapse repeated indexed layers (e.g. model.layers.[0..31].q_proj)" },
                     "recursive": { "type": "boolean", "description": "Scan subdirectories when path is a directory" },
-                    "offline": { "type": "boolean", "description": "Disable remote HTTP Range requests" },
+                    "offline": { "type": "boolean", "description": "Disable remote HTTP/cloud range requests" },
+                    "remote_budget_mb": { "type": "integer", "description": "Max remote bytes fetched in MB (default 24)" },
                     "limit": { "type": "integer", "description": "Max items to return (0 = unlimited, default 40)" }
                 },
                 "required": ["path"]
@@ -27,13 +28,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "xpeek_stats",
-            "description": "Compute streaming numeric statistics, quantiles, and NaN/Inf/zero/zero-norm-embedding anomalies on ML/data files.",
+            "description": "Compute streaming numeric statistics, quantiles, GGUF dequantized stats, LoRA Gram-matrix effective rank, and NaN/Inf/zero/dead-adapter anomalies on local or remote ML/data files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File or directory path" },
+                    "path": { "type": "string", "description": "File, directory path, or remote URI" },
                     "filter": { "type": "string", "description": "Optional glob filter for tensor or column names" },
                     "max_elements": { "type": "integer", "description": "Max elements/rows sampled per tensor or column (default 250000)" },
+                    "offline": { "type": "boolean", "description": "Disable remote HTTP/cloud range requests" },
+                    "remote_budget_mb": { "type": "integer", "description": "Max remote bytes fetched in MB (default 24)" },
                     "limit": { "type": "integer", "description": "Max tensors or columns to return (default 40)" }
                 },
                 "required": ["path"]
@@ -41,42 +44,53 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "xpeek_slice",
-            "description": "Safely preview bounded rows or tensor values from a Parquet, Arrow, CSV, JSONL, Safetensors, PyTorch ZIP, ONNX, or NumPy file.",
+            "description": "Safely preview bounded rows or tensor values from local or remote Parquet, Arrow, CSV, JSONL, Safetensors (single or sharded), GGUF (quantized or unquantized), PyTorch ZIP, ONNX, or NumPy files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File path to slice" },
+                    "path": { "type": "string", "description": "File path or remote URI to slice" },
                     "selector": { "type": "string", "description": "Tensor name or comma-separated column names" },
-                    "head": { "type": "integer", "description": "Max values or rows to preview (default 12)" }
+                    "head": { "type": "integer", "description": "Max values or rows to preview (default 12)" },
+                    "offline": { "type": "boolean", "description": "Disable remote HTTP/cloud range requests" },
+                    "remote_budget_mb": { "type": "integer", "description": "Max remote bytes fetched in MB (default 24)" }
                 },
                 "required": ["path"]
             }
         },
         {
             "name": "xpeek_diff",
-            "description": "Compare schema, shapes, dtypes, and numerical drift between two ML/data files (including cross-format diffs like .pt vs .safetensors or .arrow vs .parquet).",
+            "description": "Compare schema, shapes, dtypes, and numerical drift (MaxAbs, CosSim, SQNR dB, NormRatio) between two ML/data files, including HF SafeTensors vs GGUF with automatic name/shape/RoPE alignment, worst-first sorting, and grouped layer rollups.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path_a": { "type": "string", "description": "Baseline file path" },
-                    "path_b": { "type": "string", "description": "Comparison file path" },
+                    "path_a": { "type": "string", "description": "Baseline file path or remote URI" },
+                    "path_b": { "type": "string", "description": "Comparison file path or remote URI" },
+                    "filter": { "type": "string", "description": "Optional glob filter for tensor or column names" },
+                    "group": { "type": "boolean", "description": "Collapse repeated indexed layers into worst/mean SQNR rollups" },
+                    "sort": { "type": "string", "description": "Sort order: drift (default), abs, cos, snr, name" },
+                    "align_names": { "type": "boolean", "description": "Force HF <-> GGUF canonical name alignment (auto-enabled for GGUF vs non-GGUF)" },
+                    "values": { "type": "boolean", "description": "Fetch bounded remote tensor values within remote_budget_mb" },
                     "atol": { "type": "number", "description": "Absolute tolerance threshold" },
                     "rtol": { "type": "number", "description": "Relative tolerance threshold" },
                     "max_elements": { "type": "integer", "description": "Max elements compared per tensor (default 250000)" },
-                    "limit": { "type": "integer", "description": "Max diff entries to return (default 40)" }
+                    "offline": { "type": "boolean", "description": "Disable remote HTTP/cloud range requests" },
+                    "remote_budget_mb": { "type": "integer", "description": "Max remote bytes fetched in MB (default 24)" },
+                    "limit": { "type": "integer", "description": "Max diff entries or groups to return (default 40)" }
                 },
                 "required": ["path_a", "path_b"]
             }
         },
         {
             "name": "xpeek_check",
-            "description": "Run integrity checks, non-executing PyTorch pickle security audit (including nested _load_from_bytes), ONNX external sidecar validation, and numeric anomaly checks on a file or directory.",
+            "description": "Run integrity checks, non-executing PyTorch pickle security audit (including nested _load_from_bytes), ONNX external sidecar validation, GGUF bounds/dequant checks, LoRA dead/collapsed rank checks, and numeric anomaly checks on a file or directory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File or directory path to check" },
+                    "path": { "type": "string", "description": "File, directory path, or remote URI to check" },
                     "filter": { "type": "string", "description": "Optional glob filter" },
                     "recursive": { "type": "boolean", "description": "Scan subdirectories recursively" },
+                    "offline": { "type": "boolean", "description": "Disable remote HTTP/cloud range requests" },
+                    "remote_budget_mb": { "type": "integer", "description": "Max remote bytes fetched in MB (default 24)" },
                     "max_elements": { "type": "integer", "description": "Max elements/rows sampled per tensor or column (default 250000)" }
                 },
                 "required": ["path"]
@@ -86,6 +100,10 @@ fn tool_definitions() -> Value {
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
+    let remote_budget_mb = args
+        .get("remote_budget_mb")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(24);
     match name {
         "xpeek_inspect" => {
             let path_s = args
@@ -114,6 +132,7 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                     .get("offline")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                remote_budget_mb,
                 ..Default::default()
             };
             let rep = inspect_path(Path::new(path_s), &opts)?;
@@ -153,6 +172,11 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                     .map(|s| s.to_string()),
                 limit,
                 max_elements,
+                offline: args
+                    .get("offline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                remote_budget_mb,
                 ..Default::default()
             };
             let rep = inspect_path(Path::new(path_s), &opts)?;
@@ -175,7 +199,13 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                 .get("offline")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let text = slice_tensor_or_table_with_opts(Path::new(path_s), selector, head, offline)?;
+            let text = slice_tensor_or_table_with_budget(
+                Path::new(path_s),
+                selector,
+                head,
+                offline,
+                remote_budget_mb,
+            )?;
             Ok((text, false))
         }
         "xpeek_diff" => {
@@ -187,6 +217,16 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                 .get("path_b")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing required parameter 'path_b'".to_string())?;
+            let group = args.get("group").and_then(|v| v.as_bool()).unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(40);
+            let sort = match args.get("sort").and_then(|v| v.as_str()) {
+                Some(s) => DiffSort::parse_str(s)?,
+                None => DiffSort::Drift,
+            };
             let opts = DiffOptions {
                 atol: args.get("atol").and_then(|v| v.as_f64()),
                 rtol: args.get("rtol").and_then(|v| v.as_f64()),
@@ -195,20 +235,34 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize)
                     .unwrap_or(250_000),
-                limit: args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as usize)
-                    .unwrap_or(40),
+                limit: if group { 0 } else { limit },
                 offline: args
                     .get("offline")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
-                ..Default::default()
+                remote_budget_mb,
+                filter: args
+                    .get("filter")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                sort,
+                align_names: args.get("align_names").and_then(|v| v.as_bool()),
+                values: args
+                    .get("values")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             };
             let rep = diff_paths(Path::new(path_a), Path::new(path_b), &opts)?;
             let failed = !rep.passed;
-            let text = render_diff_with_opts(&rep, OutputMode::Agent, RenderOptions::default());
+            let text = render_diff_with_opts(
+                &rep,
+                OutputMode::Agent,
+                RenderOptions {
+                    color: false,
+                    group,
+                    limit,
+                },
+            );
             Ok((text, failed))
         }
         "xpeek_check" => {
@@ -238,6 +292,7 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                     .get("offline")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                remote_budget_mb,
                 ..Default::default()
             };
             let rep = inspect_path(Path::new(path_s), &opts)?;

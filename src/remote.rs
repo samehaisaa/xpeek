@@ -2,10 +2,11 @@ use crate::formats::columnar::{
     inspect_parquet_footer_bytes, slice_parquet_reader, stats_parquet_reader,
 };
 use crate::formats::gguf::{
-    inspect_bytes as inspect_gguf_bytes, load_for_diff_bytes as load_gguf_diff_bytes,
-    parse_gguf_header,
+    extract_gguf_arch_meta, inspect_bytes as inspect_gguf_bytes,
+    load_for_diff_bytes as load_gguf_diff_bytes, parse_gguf_header, GgufArchMeta,
 };
 use crate::formats::gguf_dequant::{decode_gguf_values, supports_dequant as supports_gguf_dequant};
+use crate::formats::name_align::canonical_tensor_name;
 use crate::formats::numpy::{inspect_npy_header_bytes, load_npy_header_for_diff, parse_npy_header};
 use crate::formats::onnx::{
     inspect_stream as inspect_onnx_stream, load_for_diff_stream as load_onnx_diff_stream,
@@ -2651,6 +2652,27 @@ pub fn slice_remote_with_budget(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteDiffLoadOpts {
+    pub offline: bool,
+    pub remote_budget_mb: u64,
+    pub filter: Option<String>,
+    pub fetch_values: bool,
+    pub max_elements: usize,
+}
+
+impl Default for RemoteDiffLoadOpts {
+    fn default() -> Self {
+        Self {
+            offline: false,
+            remote_budget_mb: DEFAULT_REMOTE_BUDGET_MB,
+            filter: None,
+            fetch_values: false,
+            max_elements: 250_000,
+        }
+    }
+}
+
 pub fn load_remote_named_tensors(
     target: &str,
     offline: bool,
@@ -2663,17 +2685,47 @@ pub fn load_remote_named_tensors_with_budget(
     offline: bool,
     remote_budget_mb: u64,
 ) -> Result<(String, Vec<NamedTensorData>, String), String> {
-    if offline {
+    let (fmt, tensors, note, _) = load_remote_named_tensors_opts(
+        target,
+        &RemoteDiffLoadOpts {
+            offline,
+            remote_budget_mb,
+            ..Default::default()
+        },
+    )?;
+    Ok((fmt, tensors, note))
+}
+
+pub fn load_remote_named_tensors_opts(
+    target: &str,
+    opts: &RemoteDiffLoadOpts,
+) -> Result<(String, Vec<NamedTensorData>, String, Option<GgufArchMeta>), String> {
+    if opts.offline {
         return Err(format!(
             "offline mode enabled; refusing remote target '{target}'"
         ));
     }
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+    let name_matches = |name: &str| -> bool {
+        match &matcher {
+            Some(m) => m.is_match(name) || m.is_match(canonical_tensor_name(name)),
+            None => true,
+        }
+    };
+
     let resolved = parse_target(target)?;
     let auth = match &resolved {
         ResolvedTarget::File { auth, .. } => auth.clone(),
         ResolvedTarget::HfRepo { .. } => RemoteAuth::BearerHf,
     };
-    let client = RemoteClient::new(remote_budget_mb, auth);
+    let client = RemoteClient::new(opts.remote_budget_mb, auth);
 
     let (url, kind) = match resolved {
         ResolvedTarget::File {
@@ -2727,79 +2779,408 @@ pub fn load_remote_named_tensors_with_budget(
         }
     };
 
+    let mut gguf_meta: Option<GgufArchMeta> = None;
+    let mut fetched_values = false;
+    let mut extra_note: Option<String> = None;
+
     let (fmt, tensors) = match kind {
         RemoteKind::Safetensors => {
-            let (parsed, _) = fetch_safetensors_header(&client, &url, 65_536)?;
-            let out = parsed
+            let (parsed, total_size) = fetch_safetensors_header(&client, &url, 65_536)?;
+            let matched: Vec<_> = parsed
                 .tensors
                 .into_iter()
-                .map(|t| NamedTensorData {
+                .filter(|t| name_matches(&t.name))
+                .collect();
+            let want_vals = opts.fetch_values || (matcher.is_some() && matched.len() <= 8);
+            let mut est_bytes = 0u64;
+            if want_vals {
+                for t in &matched {
+                    let nbytes = t.end.saturating_sub(t.start) as u64;
+                    let want = if opts.max_elements > 0 {
+                        dtype_byte_size(&t.dtype)
+                            .map(|es| (opts.max_elements as u64).saturating_mul(es as u64))
+                            .unwrap_or(nbytes)
+                            .min(nbytes)
+                    } else {
+                        nbytes
+                    };
+                    est_bytes = est_bytes.saturating_add(want);
+                }
+            }
+            let do_fetch = if want_vals && !matched.is_empty() {
+                let rem = client.remaining_budget()?;
+                if est_bytes > rem {
+                    if opts.fetch_values {
+                        return Err(format!(
+                            "remote --values diff requires {} exceeding remaining {} budget; narrow --filter, lower --max-elements, or pass --remote-budget-mb <N>",
+                            human_bytes(est_bytes),
+                            human_bytes(rem)
+                        ));
+                    }
+                    extra_note = Some(format!(
+                        "schema-only ({} needed > {} budget)",
+                        human_bytes(est_bytes),
+                        human_bytes(rem)
+                    ));
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+
+            let mut out = Vec::with_capacity(matched.len());
+            for t in matched {
+                let values = if do_fetch {
+                    let nbytes = t.end.saturating_sub(t.start) as u64;
+                    let want = if opts.max_elements > 0 {
+                        dtype_byte_size(&t.dtype)
+                            .map(|es| (opts.max_elements as u64).saturating_mul(es as u64))
+                            .unwrap_or(nbytes)
+                            .min(nbytes)
+                    } else {
+                        nbytes
+                    };
+                    if want > 0 {
+                        let abs_start = (parsed.data_offset as u64).saturating_add(t.start as u64);
+                        let abs_end = abs_start.saturating_add(want - 1);
+                        if total_size == 0 || abs_end < total_size {
+                            let chunk = client.get_range_exact(&url, abs_start, abs_end)?;
+                            fetched_values = true;
+                            decode_values_from_raw_bytes(
+                                &chunk.bytes,
+                                &t.dtype,
+                                false,
+                                opts.max_elements,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                out.push(NamedTensorData {
                     name: t.name,
                     shape: t.shape,
                     dtype: t.dtype,
-                    values: None,
-                })
-                .collect();
+                    values,
+                });
+            }
             ("safetensors (remote)".to_string(), out)
         }
         RemoteKind::SafetensorsIndex => {
-            let rep = inspect_remote_safetensors_index(
-                &client,
-                &url,
-                target,
-                &InspectOptions {
-                    limit: 0,
-                    remote_budget_mb,
-                    ..Default::default()
-                },
-            )?;
-            let out = match rep.payload {
-                ArtifactPayload::TensorTree { tensors, .. } => tensors
-                    .into_iter()
-                    .map(|t| NamedTensorData {
-                        name: t.name,
-                        shape: t.shape,
-                        dtype: t.dtype,
-                        values: None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            (format!("{} (remote)", rep.format), out)
+            let ParsedRemoteIndex { weight_map, .. } = parse_safetensors_index_json(&client, &url)?;
+            let matched_pairs: Vec<(String, String)> = weight_map
+                .iter()
+                .filter(|(name, _)| name_matches(name))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let want_vals = opts.fetch_values || (matcher.is_some() && matched_pairs.len() <= 8);
+            if want_vals && !matched_pairs.is_empty() {
+                let mut by_shard: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for (tname, shard) in &matched_pairs {
+                    by_shard
+                        .entry(shard.clone())
+                        .or_default()
+                        .push(tname.clone());
+                }
+                let mut shard_headers: BTreeMap<String, (ParsedHeader, u64)> = BTreeMap::new();
+                let mut est_bytes = 0u64;
+                for (shard, names) in &by_shard {
+                    let shard_url = sibling_url(&url, shard);
+                    let (parsed, sz) = fetch_safetensors_header(&client, &shard_url, 16_384)?;
+                    for name in names {
+                        if let Some(t) = parsed.tensors.iter().find(|x| &x.name == name) {
+                            let nbytes = t.end.saturating_sub(t.start) as u64;
+                            let want = if opts.max_elements > 0 {
+                                dtype_byte_size(&t.dtype)
+                                    .map(|es| (opts.max_elements as u64).saturating_mul(es as u64))
+                                    .unwrap_or(nbytes)
+                                    .min(nbytes)
+                            } else {
+                                nbytes
+                            };
+                            est_bytes = est_bytes.saturating_add(want);
+                        }
+                    }
+                    shard_headers.insert(shard.clone(), (parsed, sz));
+                }
+                let rem = client.remaining_budget()?;
+                let do_fetch = if est_bytes > rem {
+                    if opts.fetch_values {
+                        return Err(format!(
+                            "remote sharded --values diff requires {} exceeding remaining {} budget; narrow --filter, lower --max-elements, or pass --remote-budget-mb <N>",
+                            human_bytes(est_bytes),
+                            human_bytes(rem)
+                        ));
+                    }
+                    extra_note = Some(format!(
+                        "schema-only ({} needed > {} budget)",
+                        human_bytes(est_bytes),
+                        human_bytes(rem)
+                    ));
+                    false
+                } else {
+                    true
+                };
+                let mut out = Vec::with_capacity(matched_pairs.len());
+                for (tname, shard) in matched_pairs {
+                    let Some((parsed, sz)) = shard_headers.get(&shard) else {
+                        continue;
+                    };
+                    let Some(t) = parsed.tensors.iter().find(|x| x.name == tname) else {
+                        continue;
+                    };
+                    let values = if do_fetch {
+                        let nbytes = t.end.saturating_sub(t.start) as u64;
+                        let want = if opts.max_elements > 0 {
+                            dtype_byte_size(&t.dtype)
+                                .map(|es| (opts.max_elements as u64).saturating_mul(es as u64))
+                                .unwrap_or(nbytes)
+                                .min(nbytes)
+                        } else {
+                            nbytes
+                        };
+                        if want > 0 {
+                            let shard_url = sibling_url(&url, &shard);
+                            let abs_start =
+                                (parsed.data_offset as u64).saturating_add(t.start as u64);
+                            let abs_end = abs_start.saturating_add(want - 1);
+                            if *sz == 0 || abs_end < *sz {
+                                let chunk =
+                                    client.get_range_exact(&shard_url, abs_start, abs_end)?;
+                                fetched_values = true;
+                                decode_values_from_raw_bytes(
+                                    &chunk.bytes,
+                                    &t.dtype,
+                                    false,
+                                    opts.max_elements,
+                                )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    out.push(NamedTensorData {
+                        name: t.name.clone(),
+                        shape: t.shape.clone(),
+                        dtype: t.dtype.clone(),
+                        values,
+                    });
+                }
+                (
+                    format!("safetensors ({} shards touched, remote)", by_shard.len()),
+                    out,
+                )
+            } else {
+                let rep = inspect_remote_safetensors_index(
+                    &client,
+                    &url,
+                    target,
+                    &InspectOptions {
+                        limit: 0,
+                        remote_budget_mb: opts.remote_budget_mb,
+                        ..Default::default()
+                    },
+                )?;
+                let out = match rep.payload {
+                    ArtifactPayload::TensorTree { tensors, .. } => tensors
+                        .into_iter()
+                        .filter(|t| name_matches(&t.name))
+                        .map(|t| NamedTensorData {
+                            name: t.name,
+                            shape: t.shape,
+                            dtype: t.dtype,
+                            values: None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (format!("{} (remote)", rep.format), out)
+            }
         }
         RemoteKind::Gguf => {
-            let (buf, _) = fetch_gguf_header_prefix(&client, &url)?;
-            let (fmt, out) = load_gguf_diff_bytes(&buf, 0)?;
-            (format!("{fmt} (remote)"), out)
+            let (buf, total_size) = fetch_gguf_header_prefix(&client, &url)?;
+            let parsed = parse_gguf_header(&buf)?;
+            gguf_meta = Some(extract_gguf_arch_meta(&parsed.metadata));
+            let matched: Vec<_> = parsed
+                .tensors
+                .into_iter()
+                .filter(|t| name_matches(&t.name))
+                .collect();
+            let want_vals = opts.fetch_values || (matcher.is_some() && matched.len() <= 8);
+            let mut est_bytes = 0u64;
+            if want_vals {
+                for t in &matched {
+                    if supports_gguf_dequant(&t.dtype) && t.block_elems > 0 && t.bytes_per_block > 0
+                    {
+                        let want_elems = if opts.max_elements > 0 {
+                            (opts.max_elements as u64).min(t.numel)
+                        } else {
+                            t.numel
+                        };
+                        let blks = want_elems.div_ceil(t.block_elems);
+                        let wb = blks.saturating_mul(t.bytes_per_block).min(t.nbytes);
+                        est_bytes = est_bytes.saturating_add(wb);
+                    }
+                }
+            }
+            let do_fetch = if want_vals && !matched.is_empty() {
+                let rem = client.remaining_budget()?;
+                if est_bytes > rem {
+                    if opts.fetch_values {
+                        return Err(format!(
+                            "remote GGUF --values diff requires {} exceeding remaining {} budget; narrow --filter, lower --max-elements, or pass --remote-budget-mb <N>",
+                            human_bytes(est_bytes),
+                            human_bytes(rem)
+                        ));
+                    }
+                    extra_note = Some(format!(
+                        "schema-only ({} needed > {} budget)",
+                        human_bytes(est_bytes),
+                        human_bytes(rem)
+                    ));
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+
+            let mut out = Vec::with_capacity(matched.len());
+            for t in matched {
+                let values = if do_fetch
+                    && supports_gguf_dequant(&t.dtype)
+                    && t.block_elems > 0
+                    && t.bytes_per_block > 0
+                {
+                    let want_elems = if opts.max_elements > 0 {
+                        (opts.max_elements as u64).min(t.numel)
+                    } else {
+                        t.numel
+                    };
+                    let blks = want_elems.div_ceil(t.block_elems);
+                    let wb = blks.saturating_mul(t.bytes_per_block).min(t.nbytes);
+                    if wb > 0 {
+                        let abs_start = parsed.data_offset.saturating_add(t.offset);
+                        let abs_end = abs_start.saturating_add(wb - 1);
+                        if total_size == 0 || abs_end < total_size {
+                            let raw_bytes: Vec<u8> = if (abs_end + 1) <= buf.len() as u64 {
+                                buf[abs_start as usize..=(abs_end as usize)].to_vec()
+                            } else {
+                                client.get_range_exact(&url, abs_start, abs_end)?.bytes
+                            };
+                            fetched_values = true;
+                            decode_gguf_values(&raw_bytes, &t.dtype, t.numel, opts.max_elements)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                out.push(NamedTensorData {
+                    name: t.name,
+                    shape: t.shape,
+                    dtype: t.dtype,
+                    values,
+                });
+            }
+            let _ = load_gguf_diff_bytes;
+            (format!("gguf v{} (remote)", parsed.version), out)
         }
         RemoteKind::PyTorch => {
             let (pkl_bytes, prefix, _) = fetch_remote_pytorch_pickle(&client, &url)?;
             let (fmt, out) = load_pickle_bytes_for_diff(&pkl_bytes, prefix)?;
-            (format!("{fmt} (remote)"), out)
+            let filtered = out.into_iter().filter(|t| name_matches(&t.name)).collect();
+            (format!("{fmt} (remote)"), filtered)
         }
         RemoteKind::Npy => {
             let initial = client.get_range_exact(&url, 0, 4095)?;
-            let (fmt, out) = load_npy_header_for_diff(&initial.bytes)?;
+            let (fmt, mut out) = load_npy_header_for_diff(&initial.bytes)?;
+            if opts.fetch_values {
+                if let Ok(hdr) = parse_npy_header(&initial.bytes) {
+                    if let Some(es) = dtype_byte_size(&hdr.dtype) {
+                        let numel = hdr
+                            .shape
+                            .iter()
+                            .copied()
+                            .fold(1u64, |a, d| a.saturating_mul(d));
+                        let want_elems = if opts.max_elements > 0 {
+                            (opts.max_elements as u64).min(numel)
+                        } else {
+                            numel
+                        };
+                        let wb = want_elems.saturating_mul(es as u64);
+                        let rem = client.remaining_budget()?;
+                        if wb > rem {
+                            return Err(format!(
+                                "remote .npy --values diff requires {} exceeding remaining {} budget",
+                                human_bytes(wb),
+                                human_bytes(rem)
+                            ));
+                        }
+                        if wb > 0 {
+                            let abs_start = hdr.data_offset as u64;
+                            let abs_end = abs_start.saturating_add(wb - 1);
+                            let raw = if (abs_end + 1) <= initial.bytes.len() as u64 {
+                                initial.bytes[abs_start as usize..=(abs_end as usize)].to_vec()
+                            } else {
+                                client.get_range_exact(&url, abs_start, abs_end)?.bytes
+                            };
+                            if let Some(t) = out.first_mut() {
+                                t.values = decode_values_from_raw_bytes(
+                                    &raw,
+                                    &hdr.dtype,
+                                    hdr.big_endian,
+                                    opts.max_elements,
+                                );
+                                fetched_values = t.values.is_some();
+                            }
+                        }
+                    }
+                }
+            }
             (format!("{fmt} (remote)"), out)
         }
         RemoteKind::Onnx => {
             let reader = RemoteRangeReader::open(&client, url)?;
             let total_size = reader.total_size();
             let (fmt, out) = load_onnx_diff_stream(reader, total_size)?;
-            (format!("{fmt} (remote)"), out)
+            let filtered = out.into_iter().filter(|t| name_matches(&t.name)).collect();
+            (format!("{fmt} (remote)"), filtered)
         }
         RemoteKind::Parquet => {
             return Err("remote Parquet diff uses table schema comparison".to_string());
         }
     };
 
-    let note = format!(
-        "remote schema diff fetched {} ({} req{})",
+    let mode_lbl = if fetched_values {
+        "remote value diff"
+    } else {
+        "remote schema diff"
+    };
+    let mut note = format!(
+        "{mode_lbl} fetched {} ({} req{})",
         human_bytes(client.fetched()),
         client.req_count(),
         if client.req_count() == 1 { "" } else { "s" }
     );
-    Ok((fmt, tensors, note))
+    if let Some(ex) = extra_note {
+        note.push_str(&format!(" [{ex}]"));
+    }
+    Ok((fmt, tensors, note, gguf_meta))
 }
 
 pub fn is_remote_parquet(target: &str) -> bool {

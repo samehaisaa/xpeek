@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use xpeek::agent::{evaluate_read_hook, render_help_json, run_init, InitOptions};
-use xpeek::diff::{diff_paths, DiffOptions};
+use xpeek::diff::{diff_paths, DiffOptions, DiffSort};
 use xpeek::formats::{
     inspect_path, inspect_stdin_bytes, read_stdin_bytes, slice_stdin_bytes,
     slice_tensor_or_table_with_budget, InspectOptions,
@@ -16,11 +16,13 @@ const EXAMPLES: &str = "\
 Examples:
   xpeek model.safetensors --group
   xpeek hf://Qwen/Qwen2.5-72B-Instruct --group
+  xpeek s3://bucket/models/net.onnx
   xpeek check ./checkpoints/ -r
   xpeek check hf://org/repo/pytorch_model.bin
-  xpeek stats train.parquet
-  xpeek slice train.parquet id,score --head 5
-  xpeek diff model.pt model.safetensors --atol 1e-4
+  xpeek stats adapter_model.safetensors
+  xpeek slice hf://datasets/stanfordnlp/imdb/plain_text/train-00000-of-00001.parquet text,label --head 5
+  xpeek slice model-Q4_K_M.gguf blk.0.attn_q.weight --head 8
+  xpeek diff model.safetensors model-Q4_K_M.gguf --sort cos --group
   xpeek init --claude
   xpeek help --json
   git show HEAD:weights.npy | xpeek -";
@@ -30,6 +32,27 @@ enum ColorChoice {
     Auto,
     Always,
     Never,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DiffSortArg {
+    Drift,
+    Abs,
+    Cos,
+    Snr,
+    Name,
+}
+
+impl From<DiffSortArg> for DiffSort {
+    fn from(v: DiffSortArg) -> Self {
+        match v {
+            DiffSortArg::Drift => DiffSort::Drift,
+            DiffSortArg::Abs => DiffSort::Abs,
+            DiffSortArg::Cos => DiffSort::Cos,
+            DiffSortArg::Snr => DiffSort::Snr,
+            DiffSortArg::Name => DiffSort::Name,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -111,6 +134,15 @@ enum Commands {
         rtol: Option<f64>,
         #[arg(long, default_value_t = 250_000)]
         max_elements: usize,
+        /// Sort diff entries worst-first by drift, abs, cos, snr, or name
+        #[arg(long, value_enum, default_value_t = DiffSortArg::Drift)]
+        sort: DiffSortArg,
+        /// Force HF <-> GGUF canonical name alignment (auto-enabled when comparing GGUF vs non-GGUF)
+        #[arg(long)]
+        align_names: bool,
+        /// Fetch bounded tensor values for remote diff (within --remote-budget-mb)
+        #[arg(long)]
+        values: bool,
     },
     /// Validate file or directory integrity, PyTorch pickle security, and numeric anomalies
     Check {
@@ -323,14 +355,21 @@ fn main() -> ExitCode {
             atol,
             rtol,
             max_elements,
+            sort,
+            align_names,
+            values,
         }) => {
             let opts = DiffOptions {
                 atol: *atol,
                 rtol: *rtol,
                 max_elements: *max_elements,
-                limit: cli.limit,
+                limit: if cli.group { 0 } else { cli.limit },
                 offline: cli.offline,
                 remote_budget_mb: cli.remote_budget_mb,
+                filter: cli.filter.clone(),
+                sort: (*sort).into(),
+                align_names: if *align_names { Some(true) } else { None },
+                values: *values,
             };
             diff_paths(file_a, file_b, &opts).map(|r| {
                 let code = if r.passed { 0 } else { 1 };
@@ -421,7 +460,7 @@ fn main() -> ExitCode {
                 })
             }
             None => Err(
-                "provide a file path, directory, remote URL (hf://, https://), or '-' for stdin (run `xpeek --help`)"
+                "provide a file path, directory, remote URL (hf://, https://, s3://, gs://), or '-' for stdin (run `xpeek --help`)"
                     .to_string(),
             ),
         },

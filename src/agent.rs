@@ -344,7 +344,7 @@ fn format_catalog() -> Vec<Value> {
             "extensions": [".parquet", ".pq"],
             "kind": "table",
             "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
-            "notes": "Uncompressed Thrift footer inspect (<1 ms); Zstd, Snappy, Gzip and LZ4 row-group decoding; FixedSizeList float embedding zero-norm checks."
+            "notes": "Thrift footer inspect (<1 ms); Zstd, Snappy, Gzip and LZ4 projected local and remote Range slice/stats with row-group pruning; FixedSizeList float embedding zero-norm checks."
         }),
         json!({
             "id": "arrow",
@@ -358,7 +358,7 @@ fn format_catalog() -> Vec<Value> {
             "extensions": [".safetensors", ".safetensors.index.json"],
             "kind": "tensor_tree",
             "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
-            "notes": "Zero-copy mmap header parser; FP8 (E4M3FN/E5M2), BF16, F16, F32, F64 and integer stats; bounds checks."
+            "notes": "Zero-copy mmap header parser; FP8 (E4M3FN/E5M2), BF16, F16, F32, F64 and integer stats; sibling config.json VRAM/MoE/MLA summaries; exact Gram-matrix LoRA X-Ray; sharded remote slice/stats."
         }),
         json!({
             "id": "pytorch",
@@ -372,7 +372,7 @@ fn format_catalog() -> Vec<Value> {
             "extensions": [".onnx"],
             "kind": "tensor_tree",
             "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
-            "notes": "Pure-Rust streaming Protobuf wire reader skipping weight payloads in O(1); op histogram, graph inputs/outputs, and external data sidecar validation."
+            "notes": "Pure-Rust streaming Protobuf wire reader skipping weight payloads in O(1) locally and over remote HTTP/S3/GCS Range; op histogram, graph inputs/outputs, and external data sidecar validation."
         }),
         json!({
             "id": "numpy",
@@ -385,8 +385,8 @@ fn format_catalog() -> Vec<Value> {
             "id": "gguf",
             "extensions": [".gguf"],
             "kind": "tensor_tree",
-            "capabilities": ["inspect", "diff", "textconv"],
-            "notes": "GGUF v1/v2/v3 header parser with quantized block-size accounting, weights + FP16 KV-cache VRAM estimates (4K/8K/32K), and remote HTTP Range peeking."
+            "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
+            "notes": "GGUF v1/v2/v3 header parser with weights + FP16/Q8_0 KV-cache VRAM and GPU fit; pure-Rust dequantization (q4_0..q8_0, q2_k..q6_k) for local stats/slice/diff, remote block slice, and HF <-> GGUF aligned diff with RoPE Q/K unpermutation."
         }),
         json!({
             "id": "tabular",
@@ -445,21 +445,22 @@ pub fn render_help_json(format_filter: Option<&str>) -> Result<String, String> {
             "--group (-g)",
             "--recursive (-r)",
             "--offline",
+            "--remote-budget-mb <N>",
             "--filter <glob>",
             "--limit <N>",
             "--color <auto|always|never>"
         ],
         "remote_uris": {
-            "schemes": ["hf://", "https://", "http://"],
-            "supported_formats": [".safetensors", ".safetensors.index.json", ".gguf", ".pt/.pth/.ckpt/.bin/.pkl", ".parquet", ".npy"],
-            "notes": "Uses bounded HTTP Range requests without downloading full checkpoints. Local paths stay offline and --offline blocks remote URLs."
+            "schemes": ["hf://", "https://", "http://", "s3://", "gs://"],
+            "supported_formats": [".safetensors", ".safetensors.index.json", ".gguf", ".onnx", ".pt/.pth/.ckpt/.bin/.pkl", ".parquet", ".npy"],
+            "notes": "Uses bounded HTTP/cloud Range requests without downloading full checkpoints (SigV4 for s3://, Bearer token for gs:// and hf://). Local paths stay offline and --offline blocks remote URLs."
         },
         "commands": [
-            {"name": "inspect", "usage": "xpeek [inspect] <file|dir|hf://...|https://...|->", "summary": "Header/mmap or remote HTTP Range metadata inspection"},
-            {"name": "stats", "usage": "xpeek stats <file|dir|->", "summary": "Numeric statistics, quantiles, sparklines, and anomaly detection"},
-            {"name": "slice", "usage": "xpeek slice <file|hf://...|https://...|-> [selector] [--head N]", "summary": "Bounded preview of rows or tensor elements"},
-            {"name": "diff", "usage": "xpeek diff <a> <b> [--atol N] [--rtol N]", "summary": "Schema, shape, dtype, and numerical drift comparison (local or remote)"},
-            {"name": "check", "usage": "xpeek check <file|dir|hf://...|https://...|-> [-r]", "summary": "Integrity, non-executing PyTorch pickle security audit, and anomaly check"},
+            {"name": "inspect", "usage": "xpeek [inspect] <file|dir|hf://...|https://...|s3://...|gs://...|->", "summary": "Header/mmap or remote Range metadata inspection with arch/VRAM/MoE/MLA and LoRA summaries"},
+            {"name": "stats", "usage": "xpeek stats <file|dir|url|->", "summary": "Numeric statistics, quantiles, GGUF dequantized stats, LoRA effective rank, and anomaly detection"},
+            {"name": "slice", "usage": "xpeek slice <file|url|-> [selector] [--head N]", "summary": "Bounded preview of rows or tensor elements (including remote Parquet, sharded SafeTensors, and quantized GGUF)"},
+            {"name": "diff", "usage": "xpeek diff <a> <b> [--sort drift|abs|cos|snr|name] [--group] [--filter <glob>] [--align-names] [--values] [--atol N] [--rtol N]", "summary": "Schema, shape, dtype, SQNR, and numerical drift comparison (local or remote, including HF <-> GGUF)"},
+            {"name": "check", "usage": "xpeek check <file|dir|url|-> [-r]", "summary": "Integrity, non-executing PyTorch pickle security audit, LoRA health, and anomaly check"},
             {"name": "textconv", "usage": "xpeek textconv <file>", "summary": "Deterministic canonical output for git diff drivers (LFS-aware)"},
             {"name": "git-init", "usage": "xpeek git-init [--uninstall]", "summary": "Configure git diff textconv driver in .git/info/attributes"},
             {"name": "init", "usage": "xpeek init [--claude|--codex|--cursor|--gemini|--antigravity|--all] [--global] [--dry-run] [--uninstall]", "summary": "Install safe Read redirect hook and slim SKILL.md for coding agents"},

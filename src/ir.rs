@@ -234,9 +234,30 @@ pub struct TensorDiffEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cosine_sim: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub snr_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub norm_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nan_a: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nan_b: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffGroup {
+    pub pattern: String,
+    pub count: usize,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_max_abs: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_cosine_sim: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_snr_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_snr_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst_layer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -473,6 +494,159 @@ pub fn collapse_tensor_groups(tensors: &[TensorInfo]) -> Vec<TensorGroup> {
                         dtype: acc.dtype,
                         nbytes: acc.nbytes,
                         numel: acc.numel,
+                    });
+                }
+            }
+            None => {
+                if let Some(idx) = s_iter.next() {
+                    out.push(singletons[idx].clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn diff_status_rank(status: &str) -> u8 {
+    match status {
+        "fail" | "shape_mismatch" => 3,
+        "changed" | "dtype_changed" => 2,
+        "exact" | "schema_match" => 1,
+        _ => 0,
+    }
+}
+
+fn diff_entry_drift_score(e: &TensorDiffEntry) -> f64 {
+    if let Some(c) = e.cosine_sim {
+        if c.is_finite() {
+            return 1.0 - c;
+        }
+    }
+    if let Some(snr) = e.snr_db {
+        if snr.is_finite() {
+            return 1000.0 - snr;
+        }
+    }
+    e.max_abs.unwrap_or(0.0)
+}
+
+/// Collapse repeated numeric-indexed diff entries (e.g. `model.layers.[0..31].self_attn.q_proj.weight`)
+/// keeping the worst drift, worst cosine, worst/mean SQNR, and worst layer name per group.
+pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
+    type Key = (String, String);
+    struct Acc {
+        prefix: String,
+        suffix: String,
+        indices: Vec<u64>,
+        raw_names: Vec<String>,
+        status: String,
+        worst_max_abs: Option<f64>,
+        worst_cos: Option<f64>,
+        worst_snr: Option<f64>,
+        snr_sum: f64,
+        snr_cnt: usize,
+        worst_score: f64,
+        worst_layer: Option<String>,
+    }
+
+    let mut order: Vec<Option<Key>> = Vec::new();
+    let mut grouped: BTreeMap<Key, Acc> = BTreeMap::new();
+    let mut singletons: Vec<DiffGroup> = Vec::new();
+    let mut singleton_slots: Vec<usize> = Vec::new();
+
+    for e in entries {
+        if let Some((prefix, idx, suffix)) = split_numeric_segment(&e.name) {
+            let key = (prefix.clone(), suffix.clone());
+            let score = diff_entry_drift_score(e);
+            if let Some(acc) = grouped.get_mut(&key) {
+                acc.indices.push(idx);
+                acc.raw_names.push(e.name.clone());
+                if diff_status_rank(&e.status) > diff_status_rank(&acc.status) {
+                    acc.status = e.status.clone();
+                }
+                if let Some(ma) = e.max_abs {
+                    acc.worst_max_abs = Some(acc.worst_max_abs.map(|c| c.max(ma)).unwrap_or(ma));
+                }
+                if let Some(cos) = e.cosine_sim {
+                    acc.worst_cos = Some(acc.worst_cos.map(|c| c.min(cos)).unwrap_or(cos));
+                }
+                if let Some(snr) = e.snr_db {
+                    if snr.is_finite() {
+                        acc.worst_snr = Some(acc.worst_snr.map(|c| c.min(snr)).unwrap_or(snr));
+                        acc.snr_sum += snr;
+                        acc.snr_cnt += 1;
+                    }
+                }
+                if score > acc.worst_score || acc.worst_layer.is_none() {
+                    acc.worst_score = score;
+                    acc.worst_layer = Some(e.name.clone());
+                }
+            } else {
+                let snr_finite = e.snr_db.filter(|v| v.is_finite());
+                order.push(Some(key.clone()));
+                grouped.insert(
+                    key,
+                    Acc {
+                        prefix,
+                        suffix,
+                        indices: vec![idx],
+                        raw_names: vec![e.name.clone()],
+                        status: e.status.clone(),
+                        worst_max_abs: e.max_abs,
+                        worst_cos: e.cosine_sim,
+                        worst_snr: snr_finite,
+                        snr_sum: snr_finite.unwrap_or(0.0),
+                        snr_cnt: usize::from(snr_finite.is_some()),
+                        worst_score: score,
+                        worst_layer: Some(e.name.clone()),
+                    },
+                );
+            }
+        } else {
+            let slot = singletons.len();
+            let snr_finite = e.snr_db.filter(|v| v.is_finite());
+            singletons.push(DiffGroup {
+                pattern: e.name.clone(),
+                count: 1,
+                status: e.status.clone(),
+                worst_max_abs: e.max_abs,
+                worst_cosine_sim: e.cosine_sim,
+                worst_snr_db: snr_finite,
+                mean_snr_db: snr_finite,
+                worst_layer: None,
+            });
+            order.push(None);
+            singleton_slots.push(slot);
+        }
+    }
+
+    let mut out = Vec::with_capacity(order.len());
+    let mut s_iter = singleton_slots.into_iter();
+    for item in order {
+        match item {
+            Some(key) => {
+                if let Some(mut acc) = grouped.remove(&key) {
+                    let count = acc.raw_names.len();
+                    let pattern = if count == 1 {
+                        acc.raw_names.pop().unwrap_or_default()
+                    } else {
+                        let range = format_index_range(&mut acc.indices);
+                        format!("{}{range}{}", acc.prefix, acc.suffix)
+                    };
+                    let mean_snr_db = if acc.snr_cnt > 0 {
+                        Some(acc.snr_sum / acc.snr_cnt as f64)
+                    } else {
+                        None
+                    };
+                    out.push(DiffGroup {
+                        pattern,
+                        count,
+                        status: acc.status,
+                        worst_max_abs: acc.worst_max_abs,
+                        worst_cosine_sim: acc.worst_cos,
+                        worst_snr_db: acc.worst_snr,
+                        mean_snr_db,
+                        worst_layer: if count > 1 { acc.worst_layer } else { None },
                     });
                 }
             }

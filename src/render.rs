@@ -1,6 +1,7 @@
 use crate::ir::{
-    collapse_tensor_groups, format_shape, human_bytes, human_count, truncate_tail, ArtifactPayload,
-    DiffReport, InspectReport, LoraSummary, ModelSummary, SecurityStatus, Severity,
+    collapse_diff_groups, collapse_tensor_groups, format_shape, human_bytes, human_count,
+    truncate_tail, ArtifactPayload, DiffReport, InspectReport, LoraSummary, ModelSummary,
+    SecurityStatus, Severity,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -119,9 +120,23 @@ pub fn render_diff(report: &DiffReport, mode: OutputMode) -> String {
 
 pub fn render_diff_with_opts(report: &DiffReport, mode: OutputMode, opts: RenderOptions) -> String {
     match mode {
-        OutputMode::Json => serde_json::to_string_pretty(report)
-            .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")),
-        OutputMode::Agent => render_diff_agent(report),
+        OutputMode::Json => {
+            if opts.group {
+                let mut groups = collapse_diff_groups(&report.entries);
+                if opts.limit > 0 && groups.len() > opts.limit {
+                    groups.truncate(opts.limit);
+                }
+                let val = serde_json::json!({
+                    "report": report,
+                    "groups": groups,
+                });
+                return serde_json::to_string_pretty(&val)
+                    .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
+            }
+            serde_json::to_string_pretty(report)
+                .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+        }
+        OutputMode::Agent => render_diff_agent(report, opts),
         OutputMode::Human | OutputMode::Textconv => render_diff_human(report, opts),
     }
 }
@@ -1017,55 +1032,152 @@ fn render_diff_human(r: &DiffReport, opts: RenderOptions) -> String {
         );
     }
     if !r.entries.is_empty() {
-        let hdr = format!(
-            "  {:<32} {:<14} {:>11} {:>11} {:>10}",
-            "Name", "Status", "MaxAbs", "MaxRel", "CosSim"
-        );
-        let _ = writeln!(out, "\n{}", st.dim(&hdr));
-        for e in &r.entries {
-            let raw_st = format!("{:<14}", e.status);
-            let styled_st = match e.status.as_str() {
-                "exact" | "schema_match" => st.green(&raw_st),
-                "changed" | "dtype_changed" => st.yellow(&raw_st),
-                "fail" | "shape_mismatch" => st.red_bold(&raw_st),
-                _ => raw_st,
+        if opts.group {
+            let groups = collapse_diff_groups(&r.entries);
+            let total_groups = groups.len();
+            let show = if opts.limit > 0 {
+                total_groups.min(opts.limit)
+            } else {
+                total_groups
             };
-            let _ = writeln!(
-                out,
-                "  {:<32} {} {:>11} {:>11} {:>10}",
-                clip_name(&e.name, 32),
-                styled_st,
-                fmt_sci(e.max_abs),
-                fmt_sci(e.max_rel),
-                fmt_opt(e.cosine_sim)
+            let hidden = total_groups.saturating_sub(show);
+            let hdr = format!(
+                "  {:<44} {:>5} {:<13} {:>10} {:>9} {:>9} {:>9}",
+                "Tensor Group", "Count", "Status", "MaxAbs", "WorstCos", "WorstSNR", "MeanSNR"
             );
+            let _ = writeln!(out, "\n{}", st.dim(&hdr));
+            for g in groups.into_iter().take(show) {
+                let count_str = if g.count > 1 {
+                    st.yellow(&format!("{:>5}", format!("x{}", g.count)))
+                } else {
+                    st.dim(&format!("{:>5}", "1"))
+                };
+                let raw_st = format!("{:<13}", g.status);
+                let styled_st = match g.status.as_str() {
+                    "exact" | "schema_match" => st.green(&raw_st),
+                    "changed" | "dtype_changed" => st.yellow(&raw_st),
+                    "fail" | "shape_mismatch" => st.red_bold(&raw_st),
+                    _ => raw_st,
+                };
+                let _ = writeln!(
+                    out,
+                    "  {:<44} {} {} {:>10} {:>9} {:>9} {:>9}",
+                    clip_name(&g.pattern, 44),
+                    count_str,
+                    styled_st,
+                    fmt_sci(g.worst_max_abs),
+                    fmt_opt(g.worst_cosine_sim),
+                    fmt_snr(
+                        g.worst_snr_db,
+                        g.status == "exact" && g.worst_max_abs == Some(0.0)
+                    ),
+                    fmt_snr(
+                        g.mean_snr_db,
+                        g.status == "exact" && g.worst_max_abs == Some(0.0)
+                    ),
+                );
+            }
+            if hidden > 0 {
+                let _ = writeln!(
+                    out,
+                    "  {}",
+                    st.dim(&format!(
+                        "... ({hidden} more groups; use --limit 0 or --filter <glob>)"
+                    ))
+                );
+            }
+        } else {
+            let hdr = format!(
+                "  {:<32} {:<14} {:>10} {:>10} {:>9} {:>9} {:>8}",
+                "Name", "Status", "MaxAbs", "MaxRel", "CosSim", "SNR(dB)", "NormRat"
+            );
+            let _ = writeln!(out, "\n{}", st.dim(&hdr));
+            for e in &r.entries {
+                let raw_st = format!("{:<14}", e.status);
+                let styled_st = match e.status.as_str() {
+                    "exact" | "schema_match" => st.green(&raw_st),
+                    "changed" | "dtype_changed" => st.yellow(&raw_st),
+                    "fail" | "shape_mismatch" => st.red_bold(&raw_st),
+                    _ => raw_st,
+                };
+                let _ = writeln!(
+                    out,
+                    "  {:<32} {} {:>10} {:>10} {:>9} {:>9} {:>8}",
+                    clip_name(&e.name, 32),
+                    styled_st,
+                    fmt_sci(e.max_abs),
+                    fmt_sci(e.max_rel),
+                    fmt_opt(e.cosine_sim),
+                    fmt_snr(e.snr_db, e.status == "exact" && e.max_abs == Some(0.0)),
+                    fmt_opt(e.norm_ratio),
+                );
+            }
         }
     }
     out.trim_end().to_string()
 }
 
-fn render_diff_agent(r: &DiffReport) -> String {
+fn render_diff_agent(r: &DiffReport, opts: RenderOptions) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "diff: {} -> {}", r.path_a, r.path_b);
     let _ = writeln!(out, "passed: {}", r.passed);
     let _ = writeln!(out, "identical_schema: {}", r.identical_schema);
+    if !r.notes.is_empty() {
+        let _ = writeln!(out, "notes:");
+        for n in &r.notes {
+            let _ = writeln!(out, "  - {n}");
+        }
+    }
     if !r.added.is_empty() {
         let _ = writeln!(out, "added: [{}]", r.added.join(", "));
     }
     if !r.removed.is_empty() {
         let _ = writeln!(out, "removed: [{}]", r.removed.join(", "));
     }
-    for e in &r.entries {
-        let _ = writeln!(
-            out,
-            "  - {{name: {}, status: {}, max_abs: {}, cosine: {}}}",
-            e.name,
-            e.status,
-            fmt_sci(e.max_abs),
-            fmt_opt(e.cosine_sim)
-        );
+    if opts.group {
+        let groups = collapse_diff_groups(&r.entries);
+        let show = if opts.limit > 0 {
+            groups.len().min(opts.limit)
+        } else {
+            groups.len()
+        };
+        let _ = writeln!(out, "diff_groups:");
+        for g in groups.into_iter().take(show) {
+            let _ = writeln!(
+                out,
+                "  - {{pattern: {}, count: {}, status: {}, max_abs: {}, worst_cos: {}, worst_snr_db: {}, mean_snr_db: {}}}",
+                g.pattern,
+                g.count,
+                g.status,
+                fmt_sci(g.worst_max_abs),
+                fmt_opt(g.worst_cosine_sim),
+                fmt_snr(g.worst_snr_db, g.status == "exact" && g.worst_max_abs == Some(0.0)),
+                fmt_snr(g.mean_snr_db, g.status == "exact" && g.worst_max_abs == Some(0.0)),
+            );
+        }
+    } else {
+        for e in &r.entries {
+            let _ = writeln!(
+                out,
+                "  - {{name: {}, status: {}, max_abs: {}, cosine: {}, snr_db: {}, norm_ratio: {}}}",
+                e.name,
+                e.status,
+                fmt_sci(e.max_abs),
+                fmt_opt(e.cosine_sim),
+                fmt_snr(e.snr_db, e.status == "exact" && e.max_abs == Some(0.0)),
+                fmt_opt(e.norm_ratio),
+            );
+        }
     }
     out.trim_end().to_string()
+}
+
+fn fmt_snr(v: Option<f64>, is_exact: bool) -> String {
+    match v {
+        Some(x) => format!("{x:.2}"),
+        None if is_exact => "inf".to_string(),
+        None => "-".to_string(),
+    }
 }
 
 fn clip_name(s: &str, max: usize) -> String {

@@ -1318,3 +1318,61 @@ fn remote_sharded_safetensors_single_tensor_slice_and_stats() {
         panic!("expected TensorTree");
     }
 }
+
+#[test]
+fn remote_diff_values_and_filtered_auto_values() {
+    let vals_a: Vec<f32> = (0..256).map(|i| (i as f32) * 0.05 - 6.0).collect();
+    let vals_b: Vec<f32> = vals_a.iter().map(|&v| v + 0.01).collect();
+    let st_a = build_safetensors_bytes(&[("w.weight", vec![16, 16], vals_a)]);
+    let st_b = build_safetensors_bytes(&[("w.weight", vec![16, 16], vals_b)]);
+
+    let dir = tempdir().unwrap();
+    let local_b = dir.path().join("b.safetensors");
+    std::fs::write(&local_b, &st_b).unwrap();
+
+    let mut routes = HashMap::new();
+    routes.insert("/a.safetensors".into(), st_a);
+    let srv = MockHttpServer::start(routes, HashSet::new());
+    let url_a = srv.url("/a.safetensors");
+
+    // 1. Default remote diff without --values or --filter stays schema-only
+    let schema_only = diff_paths(Path::new(&url_a), &local_b, &DiffOptions::default()).unwrap();
+    assert!(schema_only.passed);
+    assert!(schema_only.entries[0].max_abs.is_none());
+    assert!(schema_only
+        .notes
+        .iter()
+        .any(|n| n.contains("remote schema diff")));
+
+    // 2. Explicit --values fetches bounded tensor values and computes MaxAbs, CosSim, SQNR, NormRatio
+    let with_vals = diff_paths(
+        Path::new(&url_a),
+        &local_b,
+        &DiffOptions {
+            values: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(with_vals
+        .notes
+        .iter()
+        .any(|n| n.contains("remote value diff")));
+    let e = &with_vals.entries[0];
+    assert!((e.max_abs.unwrap() - 0.01).abs() < 1e-5);
+    assert!(e.cosine_sim.unwrap() > 0.9999);
+    assert!(e.snr_db.unwrap() > 40.0);
+    assert!((e.norm_ratio.unwrap() - 1.0).abs() < 0.01);
+
+    // 3. --filter narrowing to <= 8 tensors auto-fetches values within budget
+    let filtered_vals = diff_paths(
+        Path::new(&url_a),
+        &local_b,
+        &DiffOptions {
+            filter: Some("w.*".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(filtered_vals.entries[0].max_abs.is_some());
+}

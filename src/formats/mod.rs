@@ -1,6 +1,7 @@
 pub mod columnar;
 pub mod gguf;
 pub mod gguf_dequant;
+pub mod name_align;
 pub mod numpy;
 pub mod onnx;
 pub mod pickle;

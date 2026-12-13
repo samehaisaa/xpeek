@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use tempfile::tempdir;
+use xpeek::diff::{diff_paths, DiffOptions, DiffSort};
 use xpeek::formats::gguf_dequant::{
     decode_gguf_values, dequant_block_q2_k, dequant_block_q3_k, dequant_block_q4_0,
     dequant_block_q4_1, dequant_block_q4_k, dequant_block_q5_0, dequant_block_q5_1,
@@ -15,6 +16,7 @@ use xpeek::formats::gguf_dequant::{
 };
 use xpeek::formats::{inspect_path, slice_tensor_or_table_with_opts, InspectOptions};
 use xpeek::ir::ArtifactPayload;
+use xpeek::render::{render_diff_with_opts, OutputMode, RenderOptions};
 
 fn put_f16(dst: &mut [u8], v: f32) {
     dst[..2].copy_from_slice(&f16::from_f32(v).to_le_bytes());
@@ -501,4 +503,374 @@ fn gguf_local_stats_slice_and_remote_block_slice() {
         "expected remote GGUF slice to avoid full 1.53 MB download, got {}",
         srv.bytes_served()
     );
+}
+
+fn build_safetensors_f32(tensors: &[(&str, Vec<u64>, Vec<f32>)]) -> Vec<u8> {
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::new();
+    for (name, shape, vals) in tensors {
+        let start = payload.len();
+        for v in vals {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = payload.len();
+        header.insert(
+            (*name).to_string(),
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [start, end]
+            }),
+        );
+    }
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// Simple exact/near-exact single-block Q4_K encoder for 256 values (8 sub-blocks of 32).
+fn encode_block_q4_k(vals: &[f32; 256]) -> [u8; 144] {
+    let mut out = [0u8; 144];
+    let mut sub_mins = [0.0f32; 8];
+    let mut sub_scales = [0.0f32; 8];
+    for sb in 0..8 {
+        let slice = &vals[sb * 32..(sb + 1) * 32];
+        let lo = slice.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let m = (-lo).max(0.0);
+        let range = (hi + m).max(1e-6);
+        sub_mins[sb] = m;
+        sub_scales[sb] = range / 15.0;
+    }
+    let max_sc = sub_scales.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+    let max_mn = sub_mins.iter().copied().fold(0.0f32, f32::max).max(1e-6);
+    let d = f16::from_f32(max_sc / 63.0).to_f32().max(1e-6);
+    let dmin = f16::from_f32(max_mn / 63.0).to_f32().max(1e-6);
+    put_f16(&mut out[0..2], d);
+    put_f16(&mut out[2..4], dmin);
+
+    let mut q_sc = [0u8; 8];
+    let mut q_mn = [0u8; 8];
+    for sb in 0..8 {
+        q_sc[sb] = ((sub_scales[sb] / d).round().clamp(0.0, 63.0)) as u8;
+        q_mn[sb] = ((sub_mins[sb] / dmin).round().clamp(0.0, 63.0)) as u8;
+    }
+    out[4..16].copy_from_slice(&pack_k4_scales(&q_sc, &q_mn));
+
+    for chunk in 0..4 {
+        let sb0 = chunk * 2;
+        let sb1 = sb0 + 1;
+        let d0 = d * (q_sc[sb0] as f32);
+        let m0 = dmin * (q_mn[sb0] as f32);
+        let d1 = d * (q_sc[sb1] as f32);
+        let m1 = dmin * (q_mn[sb1] as f32);
+        for l in 0..32 {
+            let v0 = vals[sb0 * 32 + l];
+            let v1 = vals[sb1 * 32 + l];
+            let q0 = if d0 > 0.0 {
+                ((v0 + m0) / d0).round().clamp(0.0, 15.0) as u8
+            } else {
+                0
+            };
+            let q1 = if d1 > 0.0 {
+                ((v1 + m1) / d1).round().clamp(0.0, 15.0) as u8
+            } else {
+                0
+            };
+            out[16 + chunk * 32 + l] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+        }
+    }
+    out
+}
+
+/// Simple single-block Q6_K encoder for 256 values (16 sub-blocks of 16).
+fn encode_block_q6_k(vals: &[f32; 256]) -> [u8; 210] {
+    let mut out = [0u8; 210];
+    let max_abs = vals
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0f32, f32::max)
+        .max(1e-6);
+    let d = f16::from_f32(max_abs / (31.0 * 32.0)).to_f32().max(1e-6);
+    put_f16(&mut out[208..210], d);
+
+    let mut q_vals = [32u8; 256];
+    let mut sc = [1i8; 16];
+    for sb in 0..16 {
+        let slice = &vals[sb * 16..(sb + 1) * 16];
+        let sb_max = slice.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let s = ((sb_max / (31.0 * d)).ceil().clamp(1.0, 127.0)) as i8;
+        sc[sb] = s;
+        let step = d * (s as f32);
+        for k in 0..16 {
+            let q = ((slice[k] / step).round().clamp(-32.0, 31.0) as i32 + 32) as u8;
+            q_vals[sb * 16 + k] = q;
+        }
+    }
+    for i in 0..16 {
+        out[192 + i] = sc[i] as u8;
+    }
+
+    for half_idx in 0..2 {
+        let y_off = half_idx * 128;
+        let ql_off = half_idx * 64;
+        let qh_off = 128 + half_idx * 32;
+        for l in 0..32 {
+            let q1 = q_vals[y_off + l];
+            let q2 = q_vals[y_off + l + 32];
+            let q3 = q_vals[y_off + l + 64];
+            let q4 = q_vals[y_off + l + 96];
+            out[ql_off + l] = (q1 & 0x0F) | ((q3 & 0x0F) << 4);
+            out[ql_off + l + 32] = (q2 & 0x0F) | ((q4 & 0x0F) << 4);
+            out[qh_off + l] = ((q1 >> 4) & 3)
+                | (((q2 >> 4) & 3) << 2)
+                | (((q3 >> 4) & 3) << 4)
+                | (((q4 >> 4) & 3) << 6);
+        }
+    }
+    out
+}
+
+/// Apply llama.cpp HF -> GGUF RoPE permutation: [n_heads, 2, head_dim/2, hidden] -> [n_heads, head_dim/2, 2, hidden].
+fn permute_hf_to_gguf_rope(
+    vals: &[f32],
+    n_heads: usize,
+    head_dim: usize,
+    hidden: usize,
+) -> Vec<f32> {
+    let half_dim = head_dim / 2;
+    let mut out = vec![0.0f32; vals.len()];
+    for h in 0..n_heads {
+        let base_row = h * head_dim;
+        for k in 0..half_dim {
+            let hf_first = (base_row + k) * hidden;
+            let hf_second = (base_row + half_dim + k) * hidden;
+            let gguf_even = (base_row + 2 * k) * hidden;
+            let gguf_odd = (base_row + 2 * k + 1) * hidden;
+            out[gguf_even..gguf_even + hidden].copy_from_slice(&vals[hf_first..hf_first + hidden]);
+            out[gguf_odd..gguf_odd + hidden].copy_from_slice(&vals[hf_second..hf_second + hidden]);
+        }
+    }
+    out
+}
+
+#[test]
+fn safetensors_vs_gguf_aligned_diff_rope_sqnr_sort_and_group() {
+    // 2 heads, head_dim = 4, hidden = 32 -> HF shape [8, 32] = 256 elems, GGUF shape [32, 8]
+    let n_heads = 2usize;
+    let head_dim = 4usize;
+    let hidden = 32usize;
+
+    // Distinct row patterns so RoPE unpermutation is strictly verified (wrong row order destroys cosine!).
+    let mut q0_hf = [0.0f32; 256];
+    let mut q1_hf = [0.0f32; 256];
+    let mut down0_hf = [0.0f32; 256];
+    let mut down1_hf = [0.0f32; 256];
+    for row in 0..8 {
+        let sign = if row % 4 < 2 { 1.0 } else { -1.0 };
+        for col in 0..32 {
+            let idx = row * 32 + col;
+            q0_hf[idx] = sign * (0.2 + (row as f32) * 0.15 + ((col as f32) * 0.37).sin() * 0.5);
+            q1_hf[idx] = q0_hf[idx] * 0.9;
+            down0_hf[idx] = ((idx as f32) * 0.21).cos() * 0.8;
+            down1_hf[idx] = ((idx as f32) * 0.31).sin() * 0.7;
+        }
+    }
+
+    // GGUF side:
+    // - blk.0.attn_q.weight: exact RoPE-permuted + Q4_K quantized q0_hf
+    // - blk.1.attn_q.weight: RoPE-permuted + deliberately degraded q1_hf so it ranks worst under --sort cos!
+    // - blk.0.ffn_down.weight / blk.1.ffn_down.weight: Q6_K quantized
+    let q0_perm: [f32; 256] = permute_hf_to_gguf_rope(&q0_hf, n_heads, head_dim, hidden)
+        .try_into()
+        .unwrap();
+    let mut q1_noisy = q1_hf;
+    for (i, v) in q1_noisy.iter_mut().enumerate() {
+        if i % 3 == 0 {
+            *v = -(*v) * 0.8;
+        }
+    }
+    let q1_perm: [f32; 256] = permute_hf_to_gguf_rope(&q1_noisy, n_heads, head_dim, hidden)
+        .try_into()
+        .unwrap();
+
+    let blk_q0 = encode_block_q4_k(&q0_perm);
+    let blk_q1 = encode_block_q4_k(&q1_perm);
+    let blk_d0 = encode_block_q6_k(&down0_hf);
+    let blk_d1 = encode_block_q6_k(&down1_hf);
+
+    let st_bytes = build_safetensors_f32(&[
+        (
+            "model.layers.0.self_attn.q_proj.weight",
+            vec![8, 32],
+            q0_hf.to_vec(),
+        ),
+        (
+            "model.layers.1.self_attn.q_proj.weight",
+            vec![8, 32],
+            q1_hf.to_vec(),
+        ),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            vec![8, 32],
+            down0_hf.to_vec(),
+        ),
+        (
+            "model.layers.1.mlp.down_proj.weight",
+            vec![8, 32],
+            down1_hf.to_vec(),
+        ),
+    ]);
+
+    // Build GGUF v3 file with llama architecture + head_count = 2
+    let mut gguf = Vec::new();
+    gguf.extend_from_slice(b"GGUF");
+    gguf.extend_from_slice(&3u32.to_le_bytes());
+    gguf.extend_from_slice(&4u64.to_le_bytes()); // 4 tensors
+    gguf.extend_from_slice(&3u64.to_le_bytes()); // 3 kv pairs
+    push_gguf_kv_str(&mut gguf, "general.architecture", "llama");
+    push_gguf_kv_u32(&mut gguf, "llama.attention.head_count", 2);
+    push_gguf_kv_u32(&mut gguf, "general.alignment", 32);
+
+    let off0 = 0u64;
+    let off1 = (144usize.div_ceil(32) * 32) as u64;
+    let off2 = off1 + (144usize.div_ceil(32) * 32) as u64;
+    let off3 = off2 + (210usize.div_ceil(32) * 32) as u64;
+
+    for (name, tid, off) in [
+        ("blk.0.attn_q.weight", 12u32, off0),
+        ("blk.1.attn_q.weight", 12u32, off1),
+        ("blk.0.ffn_down.weight", 14u32, off2),
+        ("blk.1.ffn_down.weight", 14u32, off3),
+    ] {
+        push_gguf_str(&mut gguf, name);
+        gguf.extend_from_slice(&2u32.to_le_bytes());
+        gguf.extend_from_slice(&32u64.to_le_bytes()); // ne[0] = hidden (innermost)
+        gguf.extend_from_slice(&8u64.to_le_bytes()); // ne[1] = out_dim
+        gguf.extend_from_slice(&tid.to_le_bytes());
+        gguf.extend_from_slice(&off.to_le_bytes());
+    }
+    while gguf.len() % 32 != 0 {
+        gguf.push(0);
+    }
+    let data_offset = gguf.len();
+    gguf.extend_from_slice(&blk_q0);
+    gguf.resize(data_offset + off1 as usize, 0);
+    gguf.extend_from_slice(&blk_q1);
+    gguf.resize(data_offset + off2 as usize, 0);
+    gguf.extend_from_slice(&blk_d0);
+    gguf.resize(data_offset + off3 as usize, 0);
+    gguf.extend_from_slice(&blk_d1);
+
+    let dir = tempdir().unwrap();
+    let st_path = dir.path().join("model.safetensors");
+    let gguf_path = dir.path().join("model-Q4_K_M.gguf");
+    std::fs::write(&st_path, &st_bytes).unwrap();
+    std::fs::write(&gguf_path, &gguf).unwrap();
+
+    // 1. Diff SafeTensors vs GGUF sorted by cosine (worst first)
+    let rep = diff_paths(
+        &st_path,
+        &gguf_path,
+        &DiffOptions {
+            sort: DiffSort::Cos,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep.added.is_empty(), "added: {:?}", rep.added);
+    assert!(rep.removed.is_empty(), "removed: {:?}", rep.removed);
+    assert_eq!(rep.entries.len(), 4);
+    assert!(
+        rep.notes
+            .iter()
+            .any(|n| n.contains("unpermuted GGUF RoPE Q/K layout")),
+        "notes: {:?}",
+        rep.notes
+    );
+    // Degraded layer 1 q_proj must rank #1 under --sort cos!
+    assert_eq!(
+        rep.entries[0].name,
+        "model.layers.1.self_attn.q_proj.weight"
+    );
+
+    // Clean layer 0 q_proj must have cos > 0.99 and strong positive SQNR dB after RoPE unpermutation!
+    let q0_entry = rep
+        .entries
+        .iter()
+        .find(|e| e.name == "model.layers.0.self_attn.q_proj.weight")
+        .unwrap();
+    assert_eq!(q0_entry.shape_a, Some(vec![8, 32]));
+    assert_eq!(q0_entry.shape_b, Some(vec![8, 32]));
+    assert!(
+        q0_entry.cosine_sim.unwrap() > 0.99,
+        "expected cos > 0.99 after RoPE unpermutation, got {:?}",
+        q0_entry.cosine_sim
+    );
+    assert!(
+        q0_entry.snr_db.unwrap() > 15.0,
+        "expected SQNR > 15 dB for Q4_K, got {:?}",
+        q0_entry.snr_db
+    );
+    assert!(q0_entry.norm_ratio.unwrap() > 0.9 && q0_entry.norm_ratio.unwrap() < 1.1);
+
+    // Q6_K down_proj should have even higher SQNR (> 25 dB) and cos > 0.999
+    let d0_entry = rep
+        .entries
+        .iter()
+        .find(|e| e.name == "model.layers.0.mlp.down_proj.weight")
+        .unwrap();
+    assert!(
+        d0_entry.cosine_sim.unwrap() > 0.999,
+        "got {:?}",
+        d0_entry.cosine_sim
+    );
+    assert!(d0_entry.snr_db.unwrap() > 25.0, "got {:?}", d0_entry.snr_db);
+
+    // 2. Render grouped diff in Human, Agent, and JSON modes
+    let grouped_human = render_diff_with_opts(
+        &rep,
+        OutputMode::Human,
+        RenderOptions {
+            color: false,
+            group: true,
+            limit: 40,
+        },
+    );
+    assert!(
+        grouped_human.contains("model.layers.[0..1].self_attn.q_proj.weight"),
+        "{grouped_human}"
+    );
+    assert!(
+        grouped_human.contains("model.layers.[0..1].mlp.down_proj.weight"),
+        "{grouped_human}"
+    );
+    assert!(grouped_human.contains("WorstSNR"), "{grouped_human}");
+
+    let grouped_agent = render_diff_with_opts(
+        &rep,
+        OutputMode::Agent,
+        RenderOptions {
+            color: false,
+            group: true,
+            limit: 40,
+        },
+    );
+    assert!(grouped_agent.contains("diff_groups:"), "{grouped_agent}");
+    assert!(grouped_agent.contains("worst_snr_db:"), "{grouped_agent}");
+
+    let grouped_json = render_diff_with_opts(
+        &rep,
+        OutputMode::Json,
+        RenderOptions {
+            color: false,
+            group: true,
+            limit: 40,
+        },
+    );
+    let parsed_json: serde_json::Value = serde_json::from_str(&grouped_json).unwrap();
+    assert_eq!(parsed_json["groups"].as_array().unwrap().len(), 2);
 }
