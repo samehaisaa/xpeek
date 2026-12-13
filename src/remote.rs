@@ -3,7 +3,9 @@ use crate::formats::columnar::{
 };
 use crate::formats::gguf::{
     inspect_bytes as inspect_gguf_bytes, load_for_diff_bytes as load_gguf_diff_bytes,
+    parse_gguf_header,
 };
+use crate::formats::gguf_dequant::{decode_gguf_values, supports_dequant as supports_gguf_dequant};
 use crate::formats::numpy::{inspect_npy_header_bytes, load_npy_header_for_diff, parse_npy_header};
 use crate::formats::onnx::{
     inspect_stream as inspect_onnx_stream, load_for_diff_stream as load_onnx_diff_stream,
@@ -1446,7 +1448,7 @@ fn fetch_gguf_header_prefix(client: &RemoteClient, url: &str) -> Result<(Vec<u8>
             total_size = buf.len() as u64;
         }
         // Probe if header is complete now.
-        match load_gguf_diff_bytes(&buf) {
+        match parse_gguf_header(&buf) {
             Ok(_) => return Ok((buf, total_size)),
             Err(e) if e.contains("unexpected EOF") => continue,
             Err(e) => return Err(e),
@@ -1465,6 +1467,82 @@ fn inspect_remote_gguf(
     let mut rep = inspect_gguf_bytes(&buf, display, total_size, opts)?;
     attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
     Ok(rep)
+}
+
+fn slice_remote_gguf(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    selector: Option<&str>,
+    head: usize,
+) -> Result<String, String> {
+    let (buf, total_size) = fetch_gguf_header_prefix(client, url)?;
+    let parsed = parse_gguf_header(&buf)?;
+    let target = match selector {
+        Some(sel) => parsed
+            .tensors
+            .iter()
+            .find(|t| t.name == sel)
+            .ok_or_else(|| format!("tensor '{sel}' not found in '{display}'"))?,
+        None => parsed
+            .tensors
+            .first()
+            .ok_or_else(|| "no tensors in remote GGUF file".to_string())?,
+    };
+    if !supports_gguf_dequant(&target.dtype) {
+        return Err(format!(
+            "GGUF dtype '{}' is not yet supported for dequantization/slicing",
+            target.dtype
+        ));
+    }
+    let want_elems = (head as u64).min(target.numel);
+    if want_elems == 0 || target.block_elems == 0 || target.bytes_per_block == 0 {
+        return Ok(format!(
+            "{} ({}, {:?}) first 0 values:\n[]",
+            target.name, target.dtype, target.shape
+        ));
+    }
+    let blocks_needed = want_elems.div_ceil(target.block_elems);
+    let want_bytes = blocks_needed
+        .saturating_mul(target.bytes_per_block)
+        .min(target.nbytes);
+    let abs_start = parsed
+        .data_offset
+        .checked_add(target.offset)
+        .ok_or_else(|| "GGUF tensor offset overflow".to_string())?;
+    let abs_end = abs_start
+        .checked_add(want_bytes - 1)
+        .ok_or_else(|| "GGUF tensor end offset overflow".to_string())?;
+    if total_size > 0 && abs_end >= total_size {
+        return Err(format!(
+            "tensor '{}' payload out of bounds for remote GGUF file ({})",
+            target.name,
+            human_bytes(total_size)
+        ));
+    }
+    let raw_bytes: Vec<u8> = if (abs_end + 1) <= buf.len() as u64 {
+        buf[abs_start as usize..=(abs_end as usize)].to_vec()
+    } else {
+        client.get_range_exact(url, abs_start, abs_end)?.bytes
+    };
+    let vals =
+        decode_gguf_values(&raw_bytes, &target.dtype, target.numel, head).ok_or_else(|| {
+            format!(
+                "failed to decode remote GGUF tensor '{}' ({})",
+                target.name, target.dtype
+            )
+        })?;
+    let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
+    Ok(format!(
+        "{} ({}, {:?}) first {} values ({} fetched / {}):\n[{}]",
+        target.name,
+        target.dtype,
+        target.shape,
+        vals.len(),
+        human_bytes(client.fetched()),
+        human_bytes(total_size),
+        formatted.join(", ")
+    ))
 }
 
 // --- Parquet Remote Footer Peek, ChunkReader Slice & Projected Stats ---
@@ -2511,11 +2589,17 @@ pub fn slice_remote_with_budget(
         ResolvedTarget::File {
             url,
             display,
+            kind: Some(RemoteKind::Gguf),
+            ..
+        } => slice_remote_gguf(&client, &url, &display, selector, head),
+        ResolvedTarget::File {
+            url,
+            display,
             kind: Some(RemoteKind::Npy),
             ..
         } => slice_remote_npy(&client, &url, &display, head),
         ResolvedTarget::File { display, .. } => Err(format!(
-            "remote slice is supported for .safetensors, .safetensors.index.json, .parquet, and .npy files (got '{display}')"
+            "remote slice is supported for .safetensors, .safetensors.index.json, .gguf, .parquet, and .npy files (got '{display}')"
         )),
         ResolvedTarget::HfRepo {
             repo_id,
@@ -2541,6 +2625,15 @@ pub fn slice_remote_with_budget(
                 let url =
                     hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &st_files[0].path);
                 return slice_remote_safetensors(&client, &url, &display, selector, head, None);
+            }
+            let gguf_files: Vec<_> = files
+                .iter()
+                .filter(|f| f.kind == RemoteKind::Gguf)
+                .collect();
+            if gguf_files.len() == 1 {
+                let url =
+                    hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &gguf_files[0].path);
+                return slice_remote_gguf(&client, &url, &display, selector, head);
             }
             let pq_files: Vec<_> = files
                 .iter()
@@ -2676,7 +2769,7 @@ pub fn load_remote_named_tensors_with_budget(
         }
         RemoteKind::Gguf => {
             let (buf, _) = fetch_gguf_header_prefix(&client, &url)?;
-            let (fmt, out) = load_gguf_diff_bytes(&buf)?;
+            let (fmt, out) = load_gguf_diff_bytes(&buf, 0)?;
             (format!("{fmt} (remote)"), out)
         }
         RemoteKind::PyTorch => {

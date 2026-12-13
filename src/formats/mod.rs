@@ -1,5 +1,6 @@
 pub mod columnar;
 pub mod gguf;
+pub mod gguf_dequant;
 pub mod numpy;
 pub mod onnx;
 pub mod pickle;
@@ -340,9 +341,7 @@ fn slice_with_format(
         FileFormat::Csv => tabular::slice_delimited(actual_path, b',', selector, head),
         FileFormat::Tsv => tabular::slice_delimited(actual_path, b'\t', selector, head),
         FileFormat::Jsonl => tabular::slice_jsonl(actual_path, selector, head),
-        FileFormat::Gguf => {
-            Err("tensor slicing for quantized GGUF payloads is not yet implemented".to_string())
-        }
+        FileFormat::Gguf => gguf::slice_tensor(actual_path, selector, head),
         FileFormat::SafetensorsIndex => {
             Err("select a concrete .safetensors shard to slice".to_string())
         }
@@ -693,7 +692,7 @@ pub fn load_named_tensors(
         FileFormat::Safetensors => safetensors::load_for_diff(&actual_path, max_elements),
         FileFormat::Npy => numpy::load_npy_for_diff(&actual_path, max_elements),
         FileFormat::Npz => numpy::load_npz_for_diff(&actual_path, max_elements),
-        FileFormat::Gguf => gguf::load_for_diff(&actual_path),
+        FileFormat::Gguf => gguf::load_for_diff(&actual_path, max_elements),
         FileFormat::Onnx => onnx::load_for_diff(&actual_path, max_elements),
         FileFormat::PyTorchZip => pytorch::load_pytorch_zip_for_diff(&actual_path, max_elements),
         FileFormat::Pickle => pytorch::load_raw_pickle_for_diff(&actual_path),

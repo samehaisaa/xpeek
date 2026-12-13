@@ -1,5 +1,9 @@
+use crate::formats::gguf_dequant::{decode_gguf_values, stats_gguf_tensor, supports_dequant};
 use crate::formats::{InspectOptions, NamedTensorData};
-use crate::ir::{human_bytes, truncate_head, ArtifactPayload, InspectReport, TensorInfo};
+use crate::ir::{
+    human_bytes, truncate_head, Anomaly, ArtifactPayload, InspectReport, Severity, TensorInfo,
+};
+use crate::stats::detect_numeric_anomalies;
 use globset::Glob;
 use memmap2::Mmap;
 use std::collections::BTreeMap;
@@ -105,7 +109,7 @@ fn read_kv_value(cur: &mut Cursor<'_>, vtype: u32, version: u32) -> Result<Strin
 }
 
 /// Maps ggml_type ID -> (name, block_elements, bytes_per_block).
-fn ggml_type_info(id: u32) -> (String, u64, u64) {
+pub(crate) fn ggml_type_info(id: u32) -> (String, u64, u64) {
     match id {
         0 => ("f32".into(), 1, 4),
         1 => ("f16".into(), 1, 2),
@@ -143,13 +147,27 @@ fn ggml_type_info(id: u32) -> (String, u64, u64) {
     }
 }
 
-struct ParsedGguf {
-    version: u32,
-    metadata: BTreeMap<String, String>,
-    tensors: Vec<TensorInfo>,
+#[derive(Debug, Clone)]
+pub(crate) struct RawGgufTensor {
+    pub name: String,
+    pub shape: Vec<u64>,
+    pub dtype: String,
+    pub nbytes: u64,
+    pub numel: u64,
+    pub offset: u64,
+    pub block_elems: u64,
+    pub bytes_per_block: u64,
 }
 
-fn parse_gguf(mmap: &[u8]) -> Result<ParsedGguf, String> {
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedGguf {
+    pub version: u32,
+    pub data_offset: u64,
+    pub metadata: BTreeMap<String, String>,
+    pub tensors: Vec<RawGgufTensor>,
+}
+
+pub(crate) fn parse_gguf_header(mmap: &[u8]) -> Result<ParsedGguf, String> {
     let mut cur = Cursor::new(mmap);
     if cur.take(4)? != b"GGUF" {
         return Err("invalid GGUF file: missing GGUF magic".to_string());
@@ -198,7 +216,7 @@ fn parse_gguf(mmap: &[u8]) -> Result<ParsedGguf, String> {
             shape.push(d);
         }
         let type_id = cur.read_u32()?;
-        let _offset = cur.read_u64()?;
+        let offset = cur.read_u64()?;
         let (dtype, blk, bpb) = ggml_type_info(type_id);
         let numel = shape.iter().copied().fold(1u64, |a, d| a.saturating_mul(d));
         let nbytes = if bpb > 0 && blk > 0 {
@@ -206,19 +224,35 @@ fn parse_gguf(mmap: &[u8]) -> Result<ParsedGguf, String> {
         } else {
             0
         };
-        tensors.push(TensorInfo {
+        tensors.push(RawGgufTensor {
             name,
             shape,
             dtype,
             nbytes,
             numel,
-            compression: None,
-            stats: None,
+            offset,
+            block_elems: blk,
+            bytes_per_block: bpb,
         });
     }
+
+    let alignment = metadata
+        .get("general.alignment")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&a| a > 0)
+        .unwrap_or(32);
+    let pos = cur.pos as u64;
+    let rem = pos % alignment;
+    let data_offset = if rem == 0 {
+        pos
+    } else {
+        pos.saturating_add(alignment - rem)
+    };
+
     tensors.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(ParsedGguf {
         version,
+        data_offset,
         metadata,
         tensors,
     })
@@ -293,9 +327,10 @@ pub fn inspect_bytes(
 ) -> Result<InspectReport, String> {
     let ParsedGguf {
         version,
+        data_offset,
         mut metadata,
         tensors: all_tensors,
-    } = parse_gguf(bytes)?;
+    } = parse_gguf_header(bytes)?;
     let matcher = match &opts.filter {
         Some(pat) => Some(
             Glob::new(pat)
@@ -311,6 +346,8 @@ pub fn inspect_bytes(
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut tensor_numels: Vec<(String, u64)> = Vec::with_capacity(all_tensors.len());
     let mut filtered = Vec::new();
+    let mut anomalies: Vec<Anomaly> = Vec::new();
+
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
         total_weight_bytes = total_weight_bytes.saturating_add(t.nbytes);
@@ -345,7 +382,57 @@ pub fn inspect_bytes(
         total_matched.min(opts.limit)
     };
     let truncated = total_matched.saturating_sub(show);
-    let tensors: Vec<TensorInfo> = filtered.into_iter().take(show).collect();
+
+    let mut tensors: Vec<TensorInfo> = Vec::with_capacity(show);
+    for t in filtered.into_iter().take(show) {
+        let abs_start = data_offset.checked_add(t.offset);
+        let abs_end = abs_start.and_then(|s| s.checked_add(t.nbytes));
+        let size_ok = match abs_end {
+            Some(end) if size_bytes > 0 => end <= size_bytes,
+            Some(_) => true,
+            None => false,
+        };
+        if opts.verify_integrity && size_bytes > 0 && !size_ok {
+            anomalies.push(Anomaly {
+                severity: Severity::Error,
+                code: "bad_offsets".to_string(),
+                target: t.name.clone(),
+                message: format!(
+                    "tensor payload [{}, +{}] out of bounds for {}-byte GGUF file",
+                    data_offset.saturating_add(t.offset),
+                    t.nbytes,
+                    size_bytes
+                ),
+            });
+        }
+        let stats = if opts.with_stats && supports_dequant(&t.dtype) {
+            if let (Some(s), Some(e)) = (abs_start, abs_end) {
+                if e <= bytes.len() as u64 {
+                    let slice = &bytes[s as usize..e as usize];
+                    let st = stats_gguf_tensor(slice, &t.dtype, t.numel, opts.max_elements);
+                    if let Some(ref ns) = st {
+                        detect_numeric_anomalies(&t.name, ns, &mut anomalies);
+                    }
+                    st
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        tensors.push(TensorInfo {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            nbytes: t.nbytes,
+            numel: t.numel,
+            compression: None,
+            stats,
+        });
+    }
 
     // Trim metadata to the most informative keys if very large.
     if metadata.len() > 8 {
@@ -366,6 +453,11 @@ pub fn inspect_bytes(
         metadata.insert("vram_est".to_string(), vram);
     }
 
+    let first_name = tensors
+        .first()
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "<tensor>".to_string());
+
     Ok(InspectReport {
         path: display_path.to_string(),
         format: format!("gguf v{version}"),
@@ -383,8 +475,11 @@ pub fn inspect_bytes(
             tensors,
             truncated,
         },
-        anomalies: Vec::new(),
-        next_hints: vec![format!("xpeek {display_path} --filter \"*attn*\"")],
+        anomalies,
+        next_hints: vec![
+            format!("xpeek {display_path} --filter \"*attn*\""),
+            format!("xpeek slice {display_path} \"{first_name}\""),
+        ],
     })
 }
 
@@ -401,23 +496,7 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     inspect_bytes(&mmap, &path.display().to_string(), size_bytes, opts)
 }
 
-pub fn load_for_diff_bytes(bytes: &[u8]) -> Result<(String, Vec<NamedTensorData>), String> {
-    let ParsedGguf {
-        version, tensors, ..
-    } = parse_gguf(bytes)?;
-    let out = tensors
-        .into_iter()
-        .map(|t| NamedTensorData {
-            name: t.name,
-            shape: t.shape,
-            dtype: t.dtype,
-            values: None,
-        })
-        .collect();
-    Ok((format!("gguf v{version}"), out))
-}
-
-pub fn load_for_diff(path: &Path) -> Result<(String, Vec<NamedTensorData>), String> {
+pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let size_bytes = file
         .metadata()
@@ -427,5 +506,138 @@ pub fn load_for_diff(path: &Path) -> Result<(String, Vec<NamedTensorData>), Stri
         return Err("invalid GGUF file: smaller than 4-byte magic".to_string());
     }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
-    load_for_diff_bytes(&mmap)
+    let parsed = parse_gguf_header(&mmap)?;
+    let target = match selector {
+        Some(sel) => parsed
+            .tensors
+            .iter()
+            .find(|t| t.name == sel)
+            .ok_or_else(|| format!("tensor '{sel}' not found in '{}'", path.display()))?,
+        None => parsed
+            .tensors
+            .first()
+            .ok_or_else(|| "no tensors in GGUF file".to_string())?,
+    };
+    if !supports_dequant(&target.dtype) {
+        return Err(format!(
+            "GGUF dtype '{}' is not yet supported for dequantization/slicing",
+            target.dtype
+        ));
+    }
+    let abs_start = parsed
+        .data_offset
+        .checked_add(target.offset)
+        .ok_or_else(|| format!("tensor '{}' start offset overflow", target.name))?;
+    let abs_end = abs_start
+        .checked_add(target.nbytes)
+        .ok_or_else(|| format!("tensor '{}' end offset overflow", target.name))?;
+    if abs_end > mmap.len() as u64 {
+        return Err(format!(
+            "tensor '{}' payload [{abs_start}..{abs_end}] out of bounds for {}-byte GGUF file",
+            target.name,
+            mmap.len()
+        ));
+    }
+    let slice = &mmap[abs_start as usize..abs_end as usize];
+    let vals = decode_gguf_values(slice, &target.dtype, target.numel, head).ok_or_else(|| {
+        format!(
+            "failed to decode GGUF tensor '{}' ({})",
+            target.name, target.dtype
+        )
+    })?;
+    let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
+    Ok(format!(
+        "{} ({}, {:?}) first {} values:\n[{}]",
+        target.name,
+        target.dtype,
+        target.shape,
+        vals.len(),
+        formatted.join(", ")
+    ))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GgufArchMeta {
+    pub arch: Option<String>,
+    pub head_count: Option<u64>,
+    pub head_count_kv: Option<u64>,
+}
+
+pub fn extract_gguf_arch_meta(metadata: &BTreeMap<String, String>) -> GgufArchMeta {
+    let arch = metadata.get("general.architecture").cloned();
+    let head_count = arch.as_deref().and_then(|a| {
+        metadata
+            .get(&format!("{a}.attention.head_count"))
+            .and_then(|v| v.parse::<u64>().ok())
+    });
+    let head_count_kv = arch.as_deref().and_then(|a| {
+        metadata
+            .get(&format!("{a}.attention.head_count_kv"))
+            .and_then(|v| v.parse::<u64>().ok())
+    });
+    GgufArchMeta {
+        arch,
+        head_count,
+        head_count_kv,
+    }
+}
+
+pub fn read_gguf_arch_meta(path: &Path) -> Option<GgufArchMeta> {
+    let file = File::open(path).ok()?;
+    let mmap = unsafe { Mmap::map(&file) }.ok()?;
+    let parsed = parse_gguf_header(&mmap).ok()?;
+    Some(extract_gguf_arch_meta(&parsed.metadata))
+}
+
+pub fn load_for_diff_bytes(
+    bytes: &[u8],
+    max_elements: usize,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    let ParsedGguf {
+        version,
+        data_offset,
+        tensors,
+        ..
+    } = parse_gguf_header(bytes)?;
+    let out = tensors
+        .into_iter()
+        .map(|t| {
+            let values = if supports_dequant(&t.dtype) {
+                let start = data_offset.checked_add(t.offset);
+                let end = start.and_then(|s| s.checked_add(t.nbytes));
+                match (start, end) {
+                    (Some(s), Some(e)) if e <= bytes.len() as u64 => {
+                        let raw = &bytes[s as usize..e as usize];
+                        decode_gguf_values(raw, &t.dtype, t.numel, max_elements)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            NamedTensorData {
+                name: t.name,
+                shape: t.shape,
+                dtype: t.dtype,
+                values,
+            }
+        })
+        .collect();
+    Ok((format!("gguf v{version}"), out))
+}
+
+pub fn load_for_diff(
+    path: &Path,
+    max_elements: usize,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    if size_bytes < 4 {
+        return Err("invalid GGUF file: smaller than 4-byte magic".to_string());
+    }
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
+    load_for_diff_bytes(&mmap, max_elements)
 }
