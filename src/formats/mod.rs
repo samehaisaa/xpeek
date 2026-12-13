@@ -53,6 +53,7 @@ pub struct InspectOptions {
     pub sample_rows: usize,
     pub recursive: bool,
     pub offline: bool,
+    pub remote_budget_mb: u64,
 }
 
 impl Default for InspectOptions {
@@ -66,6 +67,7 @@ impl Default for InspectOptions {
             sample_rows: 0,
             recursive: false,
             offline: false,
+            remote_budget_mb: 24,
         }
     }
 }
@@ -426,6 +428,7 @@ pub fn inspect_directory(dir: &Path, opts: &InspectOptions) -> Result<InspectRep
         sample_rows: 0,
         recursive: false,
         offline: opts.offline,
+        remote_budget_mb: opts.remote_budget_mb,
     };
 
     let mut entries = Vec::with_capacity(show);
@@ -634,9 +637,25 @@ pub fn slice_tensor_or_table_with_opts(
     head: usize,
     offline: bool,
 ) -> Result<String, String> {
+    slice_tensor_or_table_with_budget(path, selector, head, offline, 24)
+}
+
+pub fn slice_tensor_or_table_with_budget(
+    path: &Path,
+    selector: Option<&str>,
+    head: usize,
+    offline: bool,
+    remote_budget_mb: u64,
+) -> Result<String, String> {
     let raw = path.to_string_lossy();
     if crate::remote::is_remote_str(&raw) {
-        return crate::remote::slice_remote(&raw, selector, head, offline);
+        return crate::remote::slice_remote_with_budget(
+            &raw,
+            selector,
+            head,
+            offline,
+            remote_budget_mb,
+        );
     }
     let (actual_path, lfs_info) = resolve_maybe_lfs(path);
     if let Some((_, _, false)) = lfs_info {

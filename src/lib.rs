@@ -6,4 +6,5 @@ pub mod ir;
 pub mod mcp;
 pub mod remote;
 pub mod render;
+pub mod sigv4;
 pub mod stats;

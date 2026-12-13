@@ -18,11 +18,14 @@ use xpeek::render::{render_inspect_with_opts, OutputMode, RenderOptions};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+type HeaderLog = Vec<(String, HashMap<String, String>)>;
+
 struct MockHttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     bytes_served: Arc<AtomicU64>,
     requests_served: Arc<AtomicU64>,
+    headers_log: Arc<Mutex<HeaderLog>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -33,12 +36,14 @@ impl MockHttpServer {
         let stop = Arc::new(AtomicBool::new(false));
         let bytes_served = Arc::new(AtomicU64::new(0));
         let requests_served = Arc::new(AtomicU64::new(0));
+        let headers_log = Arc::new(Mutex::new(Vec::new()));
 
         let routes = Arc::new(routes);
         let ignore_range_paths = Arc::new(ignore_range_paths);
         let stop_c = stop.clone();
         let bytes_c = bytes_served.clone();
         let reqs_c = requests_served.clone();
+        let hdrs_c = headers_log.clone();
 
         let handle = thread::spawn(move || {
             for stream in listener.incoming() {
@@ -51,7 +56,14 @@ impl MockHttpServer {
                 if stop_c.load(Ordering::Relaxed) {
                     break;
                 }
-                handle_conn(stream, &routes, &ignore_range_paths, &bytes_c, &reqs_c);
+                handle_conn(
+                    stream,
+                    &routes,
+                    &ignore_range_paths,
+                    &bytes_c,
+                    &reqs_c,
+                    &hdrs_c,
+                );
             }
         });
 
@@ -60,6 +72,7 @@ impl MockHttpServer {
             stop,
             bytes_served,
             requests_served,
+            headers_log,
             handle: Some(handle),
         }
     }
@@ -80,9 +93,14 @@ impl MockHttpServer {
         self.requests_served.load(Ordering::Relaxed)
     }
 
+    fn recorded_headers(&self) -> HeaderLog {
+        self.headers_log.lock().unwrap().clone()
+    }
+
     fn reset_counters(&self) {
         self.bytes_served.store(0, Ordering::Relaxed);
         self.requests_served.store(0, Ordering::Relaxed);
+        self.headers_log.lock().unwrap().clear();
     }
 }
 
@@ -102,6 +120,7 @@ fn handle_conn(
     ignore_range_paths: &HashSet<String>,
     bytes_served: &AtomicU64,
     requests_served: &AtomicU64,
+    headers_log: &Mutex<HeaderLog>,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
@@ -116,6 +135,7 @@ fn handle_conn(
     let path_only = raw_target.split('?').next().unwrap_or(raw_target);
 
     let mut range_hdr: Option<String> = None;
+    let mut req_headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -126,15 +146,22 @@ fn handle_conn(
                     break;
                 }
                 if let Some((k, v)) = trimmed.split_once(':') {
-                    if k.eq_ignore_ascii_case("range") {
-                        range_hdr = Some(v.trim().to_string());
+                    let key_low = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_string();
+                    if key_low == "range" {
+                        range_hdr = Some(val.clone());
                     }
+                    req_headers.insert(key_low, val);
                 }
             }
         }
     }
 
     requests_served.fetch_add(1, Ordering::Relaxed);
+    headers_log
+        .lock()
+        .unwrap()
+        .push((path_only.to_string(), req_headers));
 
     let Some(body) = routes.get(raw_target).or_else(|| routes.get(path_only)) else {
         let _ = write!(
@@ -856,4 +883,214 @@ fn hf_uri_discovery_offline_guard_and_non_range_refusal() {
     } else {
         std::env::remove_var("HF_ENDPOINT");
     }
+}
+
+fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_tag(out: &mut Vec<u8>, field: u32, wire_type: u8) {
+    pb_varint(out, ((field as u64) << 3) | (wire_type as u64));
+}
+
+fn pb_bytes_field(out: &mut Vec<u8>, field: u32, payload: &[u8]) {
+    pb_tag(out, field, 2);
+    pb_varint(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+fn build_large_onnx_bytes(weight_bytes_each: usize) -> Vec<u8> {
+    let make_tensor = |name: &str, elems: usize| -> Vec<u8> {
+        let mut t = Vec::new();
+        pb_tag(&mut t, 1, 0);
+        pb_varint(&mut t, elems as u64);
+        pb_tag(&mut t, 2, 0);
+        pb_varint(&mut t, 1); // FLOAT (f32)
+        pb_bytes_field(&mut t, 8, name.as_bytes());
+        let raw = vec![0u8; elems * 4];
+        pb_bytes_field(&mut t, 9, &raw);
+        t
+    };
+    let elems = weight_bytes_each / 4;
+    let t1 = make_tensor("layer0.weight", elems);
+    let t2 = make_tensor("layer1.weight", elems);
+
+    let mut node = Vec::new();
+    pb_bytes_field(&mut node, 4, b"MatMul");
+
+    let mut graph = Vec::new();
+    pb_bytes_field(&mut graph, 1, &node);
+    pb_bytes_field(&mut graph, 2, b"test_graph");
+    pb_bytes_field(&mut graph, 5, &t1);
+    pb_bytes_field(&mut graph, 5, &t2);
+
+    let mut opset = Vec::new();
+    pb_tag(&mut opset, 2, 0);
+    pb_varint(&mut opset, 17);
+
+    let mut model = Vec::new();
+    pb_tag(&mut model, 1, 0);
+    pb_varint(&mut model, 9); // ir_version
+    pb_bytes_field(&mut model, 2, b"xpeek-test");
+    pb_bytes_field(&mut model, 7, &graph);
+    pb_bytes_field(&mut model, 8, &opset);
+    model
+}
+
+#[test]
+fn aws_sigv4_official_test_vector() {
+    use xpeek::sigv4::{sign_request_headers_with_timestamp, AwsCreds};
+
+    let creds = AwsCreds {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        session_token: None,
+        region: "us-east-1".to_string(),
+        endpoint_url: None,
+    };
+    let hdrs = sign_request_headers_with_timestamp(
+        "GET",
+        "examplebucket.s3.amazonaws.com",
+        "/test.txt",
+        "",
+        Some("bytes=0-9"),
+        &creds,
+        "20130524T000000Z",
+    );
+    let auth = hdrs
+        .iter()
+        .find(|(k, _)| k == "Authorization")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert_eq!(
+        auth,
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    );
+}
+
+#[test]
+fn remote_s3_gs_and_onnx_range_peek() {
+    let _guard = ENV_LOCK.lock().unwrap();
+
+    // 4 MB ONNX model (two 2 MB f32 raw_data tensors)
+    let onnx_bytes = build_large_onnx_bytes(2 * 1024 * 1024);
+    assert!(onnx_bytes.len() > 4 * 1024 * 1024);
+    let st_bytes = build_safetensors_bytes(&[("gcs.weight", vec![4, 4], vec![1.0; 16])]);
+
+    let mut routes = HashMap::new();
+    routes.insert("/mybucket/models/net.onnx".into(), onnx_bytes.clone());
+    routes.insert("/ml-bucket/weights.safetensors".into(), st_bytes.clone());
+    let srv = MockHttpServer::start(routes, HashSet::new());
+
+    let save_env = |k: &str| std::env::var(k).ok();
+    let restore_env = |k: &str, v: Option<String>| {
+        if let Some(val) = v {
+            std::env::set_var(k, val);
+        } else {
+            std::env::remove_var(k);
+        }
+    };
+    let prev_ep = save_env("AWS_ENDPOINT_URL");
+    let prev_ak = save_env("AWS_ACCESS_KEY_ID");
+    let prev_sk = save_env("AWS_SECRET_ACCESS_KEY");
+    let prev_reg = save_env("AWS_REGION");
+    let prev_gcs_ep = save_env("GCS_ENDPOINT");
+    let prev_gcs_tok = save_env("GOOGLE_OAUTH_ACCESS_TOKEN");
+
+    std::env::set_var("AWS_ENDPOINT_URL", srv.base_url());
+    std::env::set_var("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE");
+    std::env::set_var(
+        "AWS_SECRET_ACCESS_KEY",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    );
+    std::env::set_var("AWS_REGION", "us-east-1");
+    std::env::set_var("GCS_ENDPOINT", srv.base_url());
+    std::env::set_var("GOOGLE_OAUTH_ACCESS_TOKEN", "ya29.test-gcs-token");
+
+    // 1. Remote ONNX over s3:// with SigV4: fetches < 256 KB out of > 4 MB!
+    let rep = inspect_path(
+        Path::new("s3://mybucket/models/net.onnx"),
+        &InspectOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep.format, "onnx (ir v9)");
+    assert_eq!(rep.size_bytes, onnx_bytes.len() as u64);
+    assert!(
+        srv.bytes_served() < 256 * 1024,
+        "expected <256 KB fetched for 4 MB remote ONNX, got {}",
+        srv.bytes_served()
+    );
+    if let ArtifactPayload::TensorTree {
+        tensor_count,
+        metadata,
+        ..
+    } = &rep.payload
+    {
+        assert_eq!(*tensor_count, 2);
+        assert_eq!(metadata.get("nodes").map(String::as_str), Some("1"));
+        assert!(metadata.contains_key("remote_fetched"));
+    } else {
+        panic!("expected TensorTree for remote ONNX");
+    }
+    let s3_hdrs = srv.recorded_headers();
+    assert!(!s3_hdrs.is_empty());
+    for (p, h) in &s3_hdrs {
+        assert_eq!(p, "/mybucket/models/net.onnx");
+        let auth = h
+            .get("authorization")
+            .expect("expected SigV4 Authorization");
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 "));
+        assert!(h.contains_key("x-amz-date"));
+        assert!(h.contains_key("x-amz-content-sha256"));
+    }
+
+    // 2. Remote SafeTensors over gs:// with GCS Bearer auth
+    srv.reset_counters();
+    let gcs_rep = inspect_path(
+        Path::new("gs://ml-bucket/weights.safetensors"),
+        &InspectOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(gcs_rep.format, "safetensors");
+    let gcs_hdrs = srv.recorded_headers();
+    assert_eq!(gcs_hdrs.len(), 1);
+    assert_eq!(
+        gcs_hdrs[0].1.get("authorization").map(String::as_str),
+        Some("Bearer ya29.test-gcs-token")
+    );
+
+    // 3. --offline strictly blocks s3:// and gs:// with zero HTTP requests
+    srv.reset_counters();
+    let off = InspectOptions {
+        offline: true,
+        ..Default::default()
+    };
+    assert!(
+        inspect_path(Path::new("s3://mybucket/models/net.onnx"), &off)
+            .unwrap_err()
+            .contains("offline mode")
+    );
+    assert!(
+        inspect_path(Path::new("gs://ml-bucket/weights.safetensors"), &off)
+            .unwrap_err()
+            .contains("offline mode")
+    );
+    assert_eq!(srv.requests_served(), 0);
+
+    restore_env("AWS_ENDPOINT_URL", prev_ep);
+    restore_env("AWS_ACCESS_KEY_ID", prev_ak);
+    restore_env("AWS_SECRET_ACCESS_KEY", prev_sk);
+    restore_env("AWS_REGION", prev_reg);
+    restore_env("GCS_ENDPOINT", prev_gcs_ep);
+    restore_env("GOOGLE_OAUTH_ACCESS_TOKEN", prev_gcs_tok);
 }

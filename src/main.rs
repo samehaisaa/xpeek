@@ -6,7 +6,7 @@ use xpeek::agent::{evaluate_read_hook, render_help_json, run_init, InitOptions};
 use xpeek::diff::{diff_paths, DiffOptions};
 use xpeek::formats::{
     inspect_path, inspect_stdin_bytes, read_stdin_bytes, slice_stdin_bytes,
-    slice_tensor_or_table_with_opts, InspectOptions,
+    slice_tensor_or_table_with_budget, InspectOptions,
 };
 use xpeek::git;
 use xpeek::mcp;
@@ -41,7 +41,7 @@ enum ColorChoice {
     after_help = EXAMPLES
 )]
 struct Cli {
-    /// File, directory, remote URL (hf://, https://), or '-' for stdin
+    /// File, directory, remote URL (hf://, https://, s3://, gs://), or '-' for stdin
     file: Option<PathBuf>,
 
     /// Compact token-budgeted output for coding agents
@@ -64,9 +64,13 @@ struct Cli {
     #[arg(short = 'r', long, global = true)]
     recursive: bool,
 
-    /// Disable all remote HTTP/HF range requests (strictly local offline mode)
+    /// Disable all remote HTTP/cloud range requests (strictly local offline mode)
     #[arg(long, global = true)]
     offline: bool,
+
+    /// Max remote bytes fetched per invocation in MB (default 24)
+    #[arg(long, global = true, default_value_t = 24)]
+    remote_budget_mb: u64,
 
     /// Colorize terminal output
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
@@ -265,6 +269,7 @@ fn main() -> ExitCode {
                 limit: if cli.group { 0 } else { cli.limit },
                 recursive: cli.recursive,
                 offline: cli.offline,
+                remote_budget_mb: cli.remote_budget_mb,
                 ..Default::default()
             };
             run_inspect_target(file, &opts).map(|r| {
@@ -280,6 +285,7 @@ fn main() -> ExitCode {
                 max_elements: *max_elements,
                 recursive: cli.recursive,
                 offline: cli.offline,
+                remote_budget_mb: cli.remote_budget_mb,
                 ..Default::default()
             };
             run_inspect_target(file, &opts).map(|r| {
@@ -296,7 +302,13 @@ fn main() -> ExitCode {
                 read_stdin_bytes(io::stdin().lock())
                     .and_then(|bytes| slice_stdin_bytes(&bytes, selector.as_deref(), *head))
             } else {
-                slice_tensor_or_table_with_opts(file, selector.as_deref(), *head, cli.offline)
+                slice_tensor_or_table_with_budget(
+                    file,
+                    selector.as_deref(),
+                    *head,
+                    cli.offline,
+                    cli.remote_budget_mb,
+                )
             };
             sliced.map(|raw| {
                 (
@@ -318,6 +330,7 @@ fn main() -> ExitCode {
                 max_elements: *max_elements,
                 limit: cli.limit,
                 offline: cli.offline,
+                remote_budget_mb: cli.remote_budget_mb,
             };
             diff_paths(file_a, file_b, &opts).map(|r| {
                 let code = if r.passed { 0 } else { 1 };
@@ -333,6 +346,7 @@ fn main() -> ExitCode {
                 max_elements: *max_elements,
                 recursive: cli.recursive,
                 offline: cli.offline,
+                remote_budget_mb: cli.remote_budget_mb,
                 ..Default::default()
             };
             run_inspect_target(file, &opts).map(|r| {
@@ -345,6 +359,7 @@ fn main() -> ExitCode {
                 with_stats: false,
                 limit: 0,
                 offline: cli.offline,
+                remote_budget_mb: cli.remote_budget_mb,
                 ..Default::default()
             };
             inspect_path(file, &opts).map(|r| {
@@ -397,6 +412,7 @@ fn main() -> ExitCode {
                     limit: if cli.group { 0 } else { cli.limit },
                     recursive: cli.recursive,
                     offline: cli.offline,
+                    remote_budget_mb: cli.remote_budget_mb,
                     ..Default::default()
                 };
                 run_inspect_target(file, &opts).map(|r| {

@@ -204,6 +204,7 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
                     .get("offline")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                ..Default::default()
             };
             let rep = diff_paths(Path::new(path_a), Path::new(path_b), &opts)?;
             let failed = !rep.passed;

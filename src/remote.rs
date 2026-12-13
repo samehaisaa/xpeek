@@ -3,6 +3,9 @@ use crate::formats::gguf::{
     inspect_bytes as inspect_gguf_bytes, load_for_diff_bytes as load_gguf_diff_bytes,
 };
 use crate::formats::numpy::{inspect_npy_header_bytes, load_npy_header_for_diff, parse_npy_header};
+use crate::formats::onnx::{
+    inspect_stream as inspect_onnx_stream, load_for_diff_stream as load_onnx_diff_stream,
+};
 use crate::formats::pickle::is_complete_pickle_prefix;
 use crate::formats::pytorch::{inspect_pickle_bytes, load_pickle_bytes_for_diff};
 use crate::formats::safetensors::{
@@ -10,21 +13,28 @@ use crate::formats::safetensors::{
 };
 use crate::formats::{InspectOptions, NamedTensorData};
 use crate::ir::{human_bytes, ArtifactPayload, DirEntrySummary, InspectReport};
+use crate::sigv4::{self, AwsCreds};
 use crate::stats::{decode_values_from_raw_bytes, dtype_byte_size};
 use flate2::read::DeflateDecoder;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-const MAX_REMOTE_BUDGET_BYTES: u64 = 24 * 1024 * 1024;
+const DEFAULT_REMOTE_BUDGET_MB: u64 = 24;
 const MAX_SINGLE_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SHARDS_CONCURRENT_PEEK: usize = 64;
 const SHARD_BATCH_SIZE: usize = 16;
+const RANGE_READER_PAGE_SIZE: u64 = 65_536;
+const RANGE_READER_CACHE_PAGES: usize = 16;
 
 pub fn is_remote_str(s: &str) -> bool {
-    s.starts_with("hf://") || s.starts_with("https://") || s.starts_with("http://")
+    s.starts_with("hf://")
+        || s.starts_with("https://")
+        || s.starts_with("http://")
+        || s.starts_with("s3://")
+        || s.starts_with("gs://")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +45,15 @@ pub enum RemoteKind {
     PyTorch,
     Parquet,
     Npy,
+    Onnx,
+}
+
+#[derive(Debug, Clone)]
+enum RemoteAuth {
+    None,
+    BearerHf,
+    BearerGcs,
+    AwsSigV4(AwsCreds),
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +62,7 @@ enum ResolvedTarget {
         url: String,
         display: String,
         kind: Option<RemoteKind>,
+        auth: RemoteAuth,
     },
     HfRepo {
         repo_id: String,
@@ -69,6 +89,40 @@ fn hf_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn gcs_endpoint() -> String {
+    std::env::var("GCS_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://storage.googleapis.com".to_string())
+}
+
+fn gcs_token() -> Option<String> {
+    std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_gs_uri(uri: &str) -> Result<(String, String), String> {
+    let Some(rest) = uri.strip_prefix("gs://") else {
+        return Err(format!("not a gs:// URI: '{uri}'"));
+    };
+    let rest = rest.trim_start_matches('/');
+    let Some((bucket, key)) = rest.split_once('/') else {
+        return Err(format!(
+            "incomplete gs:// URI '{uri}' (expected gs://bucket/key)"
+        ));
+    };
+    if bucket.is_empty() || key.is_empty() {
+        return Err(format!(
+            "incomplete gs:// URI '{uri}' (expected gs://bucket/key)"
+        ));
+    }
+    Ok((bucket.to_string(), key.to_string()))
+}
+
 fn looks_like_remote_file(name: &str) -> bool {
     infer_kind_from_url(name).is_some()
 }
@@ -87,6 +141,9 @@ pub fn infer_kind_from_url(url_or_path: &str) -> Option<RemoteKind> {
     }
     if clean.ends_with(".gguf") {
         return Some(RemoteKind::Gguf);
+    }
+    if clean.ends_with(".onnx") {
+        return Some(RemoteKind::Onnx);
     }
     if clean.ends_with(".pt")
         || clean.ends_with(".pth")
@@ -129,12 +186,53 @@ fn split_repo_rev(seg: &str) -> (&str, String) {
 }
 
 fn parse_target(raw: &str) -> Result<ResolvedTarget, String> {
-    if raw.starts_with("https://") || raw.starts_with("http://") {
-        let kind = infer_kind_from_url(raw);
+    if raw.starts_with("s3://") {
+        let (bucket, key) = sigv4::parse_s3_uri(raw)?;
+        let (region, endpoint) = sigv4::endpoint_and_region_from_env();
+        let (url, _, _) = sigv4::resolve_s3_url(&bucket, &key, &region, endpoint.as_deref());
+        let auth = match AwsCreds::from_env() {
+            Some(creds) => RemoteAuth::AwsSigV4(creds),
+            None => RemoteAuth::None,
+        };
+        let kind = infer_kind_from_url(&key);
         return Ok(ResolvedTarget::File {
-            url: raw.to_string(),
+            url,
             display: raw.to_string(),
             kind,
+            auth,
+        });
+    }
+    if raw.starts_with("gs://") {
+        let (bucket, key) = parse_gs_uri(raw)?;
+        let encoded_key = sigv4::uri_encode_path(key.trim_start_matches('/'));
+        let url = format!("{}/{bucket}/{encoded_key}", gcs_endpoint());
+        let kind = infer_kind_from_url(&key);
+        return Ok(ResolvedTarget::File {
+            url,
+            display: raw.to_string(),
+            kind,
+            auth: RemoteAuth::BearerGcs,
+        });
+    }
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        let hf_base = hf_endpoint();
+        // Rewrite pasted Hugging Face web URLs (/blob/<rev>/...) to /resolve/<rev>/...
+        let rewritten = if raw.starts_with(&hf_base) && raw.contains("/blob/") {
+            raw.replacen("/blob/", "/resolve/", 1)
+        } else {
+            raw.to_string()
+        };
+        let auth = if rewritten.starts_with(&hf_base) {
+            RemoteAuth::BearerHf
+        } else {
+            RemoteAuth::None
+        };
+        let kind = infer_kind_from_url(&rewritten);
+        return Ok(ResolvedTarget::File {
+            url: rewritten,
+            display: raw.to_string(),
+            kind,
+            auth,
         });
     }
     let Some(rest) = raw.strip_prefix("hf://") else {
@@ -179,6 +277,7 @@ fn parse_target(raw: &str) -> Result<ResolvedTarget, String> {
             kind: infer_kind_from_url(segs[1]),
             url,
             display: raw.to_string(),
+            auth: RemoteAuth::BearerHf,
         });
     }
 
@@ -203,6 +302,7 @@ fn parse_target(raw: &str) -> Result<ResolvedTarget, String> {
             url,
             display: raw.to_string(),
             kind: Some(kind),
+            auth: RemoteAuth::BearerHf,
         })
     } else {
         Ok(ResolvedTarget::HfRepo {
@@ -215,6 +315,19 @@ fn parse_target(raw: &str) -> Result<ResolvedTarget, String> {
     }
 }
 
+fn split_url_host_uri_query(url: &str) -> (String, String, String) {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let (host, path_q) = match after_scheme.split_once('/') {
+        Some((h, p)) => (h.to_string(), p),
+        None => (after_scheme.to_string(), ""),
+    };
+    let (path, query) = match path_q.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path_q, ""),
+    };
+    (host, format!("/{path}"), query.to_string())
+}
+
 struct RangeChunk {
     bytes: Vec<u8>,
     start: u64,
@@ -224,23 +337,36 @@ struct RangeChunk {
 struct RemoteClient {
     agent: ureq::Agent,
     hf_base: String,
-    token: Option<String>,
+    hf_token: Option<String>,
+    gcs_base: String,
+    gcs_token: Option<String>,
+    auth: RemoteAuth,
+    budget_bytes: u64,
     bytes_fetched: AtomicU64,
     requests: AtomicU64,
 }
 
 impl RemoteClient {
-    fn new() -> Self {
+    fn new(budget_mb: u64, auth: RemoteAuth) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
             .http_status_as_error(false)
             .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
             .user_agent(concat!("xpeek/", env!("CARGO_PKG_VERSION")))
             .build();
+        let eff_mb = if budget_mb == 0 {
+            DEFAULT_REMOTE_BUDGET_MB
+        } else {
+            budget_mb
+        };
         Self {
             agent: config.into(),
             hf_base: hf_endpoint(),
-            token: hf_token(),
+            hf_token: hf_token(),
+            gcs_base: gcs_endpoint(),
+            gcs_token: gcs_token(),
+            auth,
+            budget_bytes: eff_mb.saturating_mul(1024 * 1024),
             bytes_fetched: AtomicU64::new(0),
             requests: AtomicU64::new(0),
         }
@@ -256,34 +382,74 @@ impl RemoteClient {
 
     fn remaining_budget(&self) -> Result<u64, String> {
         let used = self.fetched();
-        if used >= MAX_REMOTE_BUDGET_BYTES {
+        if used >= self.budget_bytes {
             return Err(format!(
-                "remote inspection exceeded {} safety budget",
-                human_bytes(MAX_REMOTE_BUDGET_BYTES)
+                "remote inspection exceeded {} safety budget (pass --remote-budget-mb <N> to raise it)",
+                human_bytes(self.budget_bytes)
             ));
         }
-        Ok(MAX_REMOTE_BUDGET_BYTES - used)
+        Ok(self.budget_bytes - used)
     }
 
     fn add_auth(
         &self,
         url: &str,
-        req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+        range: Option<&str>,
+        mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
     ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
-        if let Some(tok) = &self.token {
-            if url.starts_with(&self.hf_base) {
-                return req.header("Authorization", &format!("Bearer {tok}"));
+        match &self.auth {
+            RemoteAuth::None => req,
+            RemoteAuth::BearerHf => {
+                if let Some(tok) = &self.hf_token {
+                    if url.starts_with(&self.hf_base) {
+                        req = req.header("Authorization", &format!("Bearer {tok}"));
+                    }
+                }
+                req
+            }
+            RemoteAuth::BearerGcs => {
+                if let Some(tok) = &self.gcs_token {
+                    if url.starts_with(&self.gcs_base) {
+                        req = req.header("Authorization", &format!("Bearer {tok}"));
+                    }
+                }
+                req
+            }
+            RemoteAuth::AwsSigV4(creds) => {
+                let (host, canonical_uri, canonical_query) = split_url_host_uri_query(url);
+                let signed = sigv4::sign_get_headers(
+                    &host,
+                    &canonical_uri,
+                    &canonical_query,
+                    range,
+                    creds,
+                    SystemTime::now(),
+                );
+                for (k, v) in signed {
+                    req = req.header(&k, &v);
+                }
+                req
             }
         }
-        req
     }
 
-    fn check_status(status: u16, url: &str) -> Result<(), String> {
+    fn check_status(&self, status: u16, url: &str) -> Result<(), String> {
         match status {
             200 | 206 => Ok(()),
-            401 | 403 => Err(format!(
-                "remote access denied (HTTP {status}) for '{url}'; set HF_TOKEN for private or gated Hugging Face repos"
-            )),
+            401 | 403 => {
+                let hint = match &self.auth {
+                    RemoteAuth::AwsSigV4(_) => {
+                        "check AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_REGION"
+                    }
+                    RemoteAuth::BearerGcs => {
+                        "set GOOGLE_OAUTH_ACCESS_TOKEN for private GCS buckets"
+                    }
+                    _ => "set HF_TOKEN for private or gated Hugging Face repos",
+                };
+                Err(format!(
+                    "remote access denied (HTTP {status}) for '{url}'; {hint}"
+                ))
+            }
             404 => Err(format!("remote resource not found (HTTP 404): '{url}'")),
             other => Err(format!("remote request failed (HTTP {other}) for '{url}'")),
         }
@@ -292,12 +458,12 @@ impl RemoteClient {
     fn get_small_bytes(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
         let cap = max_bytes.min(self.remaining_budget()?);
         self.requests.fetch_add(1, Ordering::Relaxed);
-        let req = self.add_auth(url, self.agent.get(url));
+        let req = self.add_auth(url, None, self.agent.get(url));
         let mut resp = req
             .call()
             .map_err(|e| format!("remote GET failed for '{url}': {e}"))?;
         let status = resp.status().as_u16();
-        Self::check_status(status, url)?;
+        self.check_status(status, url)?;
         if let Some(cl) = resp
             .headers()
             .get("content-length")
@@ -336,7 +502,7 @@ impl RemoteClient {
         let cap = want.min(self.remaining_budget()?);
         if want > cap {
             return Err(format!(
-                "remote range request ({}) exceeds remaining {} safety budget",
+                "remote range request ({}) exceeds remaining {} safety budget (pass --remote-budget-mb <N>)",
                 human_bytes(want),
                 human_bytes(cap)
             ));
@@ -345,7 +511,7 @@ impl RemoteClient {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let range_val = format!("bytes={start}-{end_inclusive}");
         let req = self
-            .add_auth(url, self.agent.get(url))
+            .add_auth(url, Some(&range_val), self.agent.get(url))
             .header("Range", &range_val);
         let mut resp = req
             .call()
@@ -364,7 +530,7 @@ impl RemoteClient {
                     .unwrap_or_else(|| "unknown".to_string())
             ));
         }
-        Self::check_status(status, url)?;
+        self.check_status(status, url)?;
 
         if status == 200 {
             let cl = resp
@@ -421,7 +587,7 @@ impl RemoteClient {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let range_val = format!("bytes=-{suffix_len}");
         let req = self
-            .add_auth(url, self.agent.get(url))
+            .add_auth(url, Some(&range_val), self.agent.get(url))
             .header("Range", &range_val);
         let mut resp = req
             .call()
@@ -431,7 +597,7 @@ impl RemoteClient {
             // File may be smaller than suffix_len on strict servers; fall back to bounded prefix.
             return self.get_range_exact(url, 0, suffix_len.saturating_sub(1));
         }
-        Self::check_status(status, url)?;
+        self.check_status(status, url)?;
         if status == 200 {
             let cl = resp
                 .headers()
@@ -1225,6 +1391,114 @@ fn inspect_remote_pytorch(
     Ok(rep)
 }
 
+// --- Page-Cached RemoteRangeReader & Remote ONNX ---
+
+struct RemoteRangeReader<'a> {
+    client: &'a RemoteClient,
+    url: String,
+    total_size: u64,
+    pos: u64,
+    page_size: u64,
+    cache: Vec<(u64, Vec<u8>)>,
+}
+
+impl<'a> RemoteRangeReader<'a> {
+    fn open(client: &'a RemoteClient, url: String) -> Result<Self, String> {
+        let initial = client.get_range_exact(&url, 0, RANGE_READER_PAGE_SIZE - 1)?;
+        let total_size = initial.total_size.unwrap_or(initial.bytes.len() as u64);
+        let mut cache = Vec::with_capacity(RANGE_READER_CACHE_PAGES);
+        if !initial.bytes.is_empty() {
+            cache.push((0, initial.bytes));
+        }
+        Ok(Self {
+            client,
+            url,
+            total_size,
+            pos: 0,
+            page_size: RANGE_READER_PAGE_SIZE,
+            cache,
+        })
+    }
+
+    fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    fn load_page(&mut self, page_idx: u64) -> io::Result<&[u8]> {
+        if let Some(pos) = self.cache.iter().position(|(idx, _)| *idx == page_idx) {
+            let entry = self.cache.remove(pos);
+            self.cache.push(entry);
+            return Ok(&self.cache.last().unwrap().1);
+        }
+        let start = page_idx.saturating_mul(self.page_size);
+        if start >= self.total_size {
+            return Ok(&[]);
+        }
+        let end = start
+            .saturating_add(self.page_size - 1)
+            .min(self.total_size.saturating_sub(1));
+        let chunk = self
+            .client
+            .get_range_exact(&self.url, start, end)
+            .map_err(io::Error::other)?;
+        if self.cache.len() >= RANGE_READER_CACHE_PAGES {
+            self.cache.remove(0);
+        }
+        self.cache.push((page_idx, chunk.bytes));
+        Ok(&self.cache.last().unwrap().1)
+    }
+}
+
+impl<'a> Read for RemoteRangeReader<'a> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_size {
+            return Ok(0);
+        }
+        let page_idx = self.pos / self.page_size;
+        let offset_in_page = (self.pos % self.page_size) as usize;
+        let page = self.load_page(page_idx)?;
+        if offset_in_page >= page.len() {
+            return Ok(0);
+        }
+        let avail = &page[offset_in_page..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl<'a> Seek for RemoteRangeReader<'a> {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let base: i128 = match style {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::End(off) => self.total_size as i128 + off as i128,
+            SeekFrom::Current(off) => self.pos as i128 + off as i128,
+        };
+        if base < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to negative offset",
+            ));
+        }
+        self.pos = base as u64;
+        Ok(self.pos)
+    }
+}
+
+fn inspect_remote_onnx(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let reader = RemoteRangeReader::open(client, url.to_string())?;
+    let total_size = reader.total_size();
+    let mut rep = inspect_onnx_stream(reader, total_size, display, opts)?;
+    attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+    Ok(rep)
+}
+
 // --- Hugging Face Repo Smart Discovery ---
 
 struct HfTreeFile {
@@ -1292,6 +1566,7 @@ fn kind_label(k: RemoteKind) -> &'static str {
         RemoteKind::PyTorch => "pytorch",
         RemoteKind::Parquet => "parquet",
         RemoteKind::Npy => "npy",
+        RemoteKind::Onnx => "onnx",
     }
 }
 
@@ -1361,6 +1636,21 @@ fn inspect_hf_repo(
     if pq_files.len() == 1 && files.len() == 1 {
         let url = hf_resolve_url(&endpoint, is_dataset, repo_id, revision, &pq_files[0].path);
         return inspect_remote_parquet(client, &url, display, opts);
+    }
+
+    let onnx_files: Vec<&HfTreeFile> = files
+        .iter()
+        .filter(|f| f.kind == RemoteKind::Onnx)
+        .collect();
+    if onnx_files.len() == 1 && files.len() == 1 {
+        let url = hf_resolve_url(
+            &endpoint,
+            is_dataset,
+            repo_id,
+            revision,
+            &onnx_files[0].path,
+        );
+        return inspect_remote_onnx(client, &url, display, opts);
     }
 
     // Multiple artifacts (e.g. GGUF quantizations or multi-shard Parquet dataset): list cleanly.
@@ -1433,7 +1723,11 @@ pub fn inspect_remote(target: &str, opts: &InspectOptions) -> Result<InspectRepo
 
     let start = Instant::now();
     let resolved = parse_target(target)?;
-    let client = RemoteClient::new();
+    let auth = match &resolved {
+        ResolvedTarget::File { auth, .. } => auth.clone(),
+        ResolvedTarget::HfRepo { .. } => RemoteAuth::BearerHf,
+    };
+    let client = RemoteClient::new(opts.remote_budget_mb, auth);
 
     let mut report = match resolved {
         ResolvedTarget::HfRepo {
@@ -1451,7 +1745,9 @@ pub fn inspect_remote(target: &str, opts: &InspectOptions) -> Result<InspectRepo
             &display,
             opts,
         )?,
-        ResolvedTarget::File { url, display, kind } => match kind {
+        ResolvedTarget::File {
+            url, display, kind, ..
+        } => match kind {
             Some(RemoteKind::Safetensors) => {
                 inspect_remote_safetensors(&client, &url, &display, opts)?
             }
@@ -1462,9 +1758,10 @@ pub fn inspect_remote(target: &str, opts: &InspectOptions) -> Result<InspectRepo
             Some(RemoteKind::PyTorch) => inspect_remote_pytorch(&client, &url, &display, opts)?,
             Some(RemoteKind::Parquet) => inspect_remote_parquet(&client, &url, &display, opts)?,
             Some(RemoteKind::Npy) => inspect_remote_npy(&client, &url, &display, opts)?,
+            Some(RemoteKind::Onnx) => inspect_remote_onnx(&client, &url, &display, opts)?,
             None => {
                 return Err(format!(
-                    "unsupported remote file extension for '{display}' (supported for remote range peek: .safetensors, .safetensors.index.json, .gguf, .pt, .pth, .ckpt, .bin, .pkl, .parquet, .npy)"
+                    "unsupported remote file extension for '{display}' (supported for remote range peek: .safetensors, .safetensors.index.json, .gguf, .onnx, .pt, .pth, .ckpt, .bin, .pkl, .parquet, .npy)"
                 ));
             }
         },
@@ -1480,23 +1777,39 @@ pub fn slice_remote(
     head: usize,
     offline: bool,
 ) -> Result<String, String> {
+    slice_remote_with_budget(target, selector, head, offline, DEFAULT_REMOTE_BUDGET_MB)
+}
+
+pub fn slice_remote_with_budget(
+    target: &str,
+    selector: Option<&str>,
+    head: usize,
+    offline: bool,
+    remote_budget_mb: u64,
+) -> Result<String, String> {
     if offline {
         return Err(format!(
             "offline mode enabled; refusing remote target '{target}'"
         ));
     }
     let resolved = parse_target(target)?;
-    let client = RemoteClient::new();
+    let auth = match &resolved {
+        ResolvedTarget::File { auth, .. } => auth.clone(),
+        ResolvedTarget::HfRepo { .. } => RemoteAuth::BearerHf,
+    };
+    let client = RemoteClient::new(remote_budget_mb, auth);
     match resolved {
         ResolvedTarget::File {
             url,
             display,
             kind: Some(RemoteKind::Safetensors),
+            ..
         } => slice_remote_safetensors(&client, &url, &display, selector, head),
         ResolvedTarget::File {
             url,
             display,
             kind: Some(RemoteKind::Npy),
+            ..
         } => slice_remote_npy(&client, &url, &display, head),
         ResolvedTarget::File { display, .. } => Err(format!(
             "remote slice is supported for .safetensors and .npy files (got '{display}')"
@@ -1511,13 +1824,25 @@ pub fn load_remote_named_tensors(
     target: &str,
     offline: bool,
 ) -> Result<(String, Vec<NamedTensorData>, String), String> {
+    load_remote_named_tensors_with_budget(target, offline, DEFAULT_REMOTE_BUDGET_MB)
+}
+
+pub fn load_remote_named_tensors_with_budget(
+    target: &str,
+    offline: bool,
+    remote_budget_mb: u64,
+) -> Result<(String, Vec<NamedTensorData>, String), String> {
     if offline {
         return Err(format!(
             "offline mode enabled; refusing remote target '{target}'"
         ));
     }
     let resolved = parse_target(target)?;
-    let client = RemoteClient::new();
+    let auth = match &resolved {
+        ResolvedTarget::File { auth, .. } => auth.clone(),
+        ResolvedTarget::HfRepo { .. } => RemoteAuth::BearerHf,
+    };
+    let client = RemoteClient::new(remote_budget_mb, auth);
 
     let (url, kind) = match resolved {
         ResolvedTarget::File {
@@ -1558,6 +1883,11 @@ pub fn load_remote_named_tensors(
                     hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &pt.path),
                     RemoteKind::PyTorch,
                 )
+            } else if let Some(ox) = files.iter().find(|f| f.kind == RemoteKind::Onnx) {
+                (
+                    hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &ox.path),
+                    RemoteKind::Onnx,
+                )
             } else {
                 return Err(format!(
                     "could not pick a single tensor artifact in '{display}'; pass the full file path"
@@ -1588,6 +1918,7 @@ pub fn load_remote_named_tensors(
                 target,
                 &InspectOptions {
                     limit: 0,
+                    remote_budget_mb,
                     ..Default::default()
                 },
             )?;
@@ -1618,6 +1949,12 @@ pub fn load_remote_named_tensors(
         RemoteKind::Npy => {
             let initial = client.get_range_exact(&url, 0, 4095)?;
             let (fmt, out) = load_npy_header_for_diff(&initial.bytes)?;
+            (format!("{fmt} (remote)"), out)
+        }
+        RemoteKind::Onnx => {
+            let reader = RemoteRangeReader::open(&client, url)?;
+            let total_size = reader.total_size();
+            let (fmt, out) = load_onnx_diff_stream(reader, total_size)?;
             (format!("{fmt} (remote)"), out)
         }
         RemoteKind::Parquet => {

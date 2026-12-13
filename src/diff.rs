@@ -13,6 +13,7 @@ pub struct DiffOptions {
     pub max_elements: usize,
     pub limit: usize,
     pub offline: bool,
+    pub remote_budget_mb: u64,
 }
 
 impl Default for DiffOptions {
@@ -23,6 +24,7 @@ impl Default for DiffOptions {
             max_elements: 250_000,
             limit: 40,
             offline: false,
+            remote_budget_mb: 24,
         }
     }
 }
@@ -73,14 +75,22 @@ fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Diff
     let raw_a = path_a.to_string_lossy();
     let raw_b = path_b.to_string_lossy();
     let (fmt_a, list_a) = if crate::remote::is_remote_str(&raw_a) {
-        let (f, t, n) = crate::remote::load_remote_named_tensors(&raw_a, opts.offline)?;
+        let (f, t, n) = crate::remote::load_remote_named_tensors_with_budget(
+            &raw_a,
+            opts.offline,
+            opts.remote_budget_mb,
+        )?;
         notes.push(format!("side A: {n}"));
         (f, t)
     } else {
         load_named_tensors(path_a, opts.max_elements)?
     };
     let (fmt_b, list_b) = if crate::remote::is_remote_str(&raw_b) {
-        let (f, t, n) = crate::remote::load_remote_named_tensors(&raw_b, opts.offline)?;
+        let (f, t, n) = crate::remote::load_remote_named_tensors_with_budget(
+            &raw_b,
+            opts.offline,
+            opts.remote_budget_mb,
+        )?;
         notes.push(format!("side B: {n}"));
         (f, t)
     } else {
@@ -193,6 +203,7 @@ fn diff_tables(
         with_stats: !any_remote,
         limit: 0,
         offline: opts.offline,
+        remote_budget_mb: opts.remote_budget_mb,
         ..Default::default()
     };
     let ra = inspect_path(path_a, &iopts)?;

@@ -196,16 +196,16 @@ impl<'a> WireReader<'a> {
 }
 
 /// Streaming seek-based wire reader avoiding full-file mmap page faults on multi-GB models.
-struct StreamWire {
-    reader: BufReader<File>,
+struct StreamWire<R: Read + Seek> {
+    reader: BufReader<R>,
     pos: u64,
     file_len: u64,
 }
 
-impl StreamWire {
-    fn new(file: File, file_len: u64) -> Self {
+impl<R: Read + Seek> StreamWire<R> {
+    fn new(inner: R, file_len: u64) -> Self {
         Self {
-            reader: BufReader::with_capacity(8192, file),
+            reader: BufReader::with_capacity(8192, inner),
             pos: 0,
             file_len,
         }
@@ -387,7 +387,10 @@ fn parse_opset_import(bytes: &[u8]) -> Result<(String, i64), String> {
     Ok((domain, version))
 }
 
-fn parse_node_op_type_stream(sw: &mut StreamWire, limit: u64) -> Result<String, String> {
+fn parse_node_op_type_stream<R: Read + Seek>(
+    sw: &mut StreamWire<R>,
+    limit: u64,
+) -> Result<String, String> {
     let mut op_type = String::new();
     while sw.pos < limit {
         let (field, wt) = sw.read_tag(limit)?;
@@ -477,8 +480,8 @@ fn parse_value_info(bytes: &[u8]) -> Result<ValueSignature, String> {
     Ok(ValueSignature { name, dtype, dims })
 }
 
-fn parse_tensor_meta_stream(
-    sw: &mut StreamWire,
+fn parse_tensor_meta_stream<R: Read + Seek>(
+    sw: &mut StreamWire<R>,
     proto_offset: u64,
     proto_len: u64,
     index: usize,
@@ -620,8 +623,8 @@ fn parse_tensor_meta_stream(
     })
 }
 
-fn parse_graph_proto_stream(
-    sw: &mut StreamWire,
+fn parse_graph_proto_stream<R: Read + Seek>(
+    sw: &mut StreamWire<R>,
     limit: u64,
     model: &mut ParsedOnnxModel,
 ) -> Result<(), String> {
@@ -677,12 +680,10 @@ fn parse_graph_proto_stream(
     Ok(())
 }
 
-fn parse_model_file(path: &Path) -> Result<(u64, ParsedOnnxModel), String> {
-    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
-    let size_bytes = file
-        .metadata()
-        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
-        .len();
+fn parse_model_stream<R: Read + Seek>(
+    reader: R,
+    size_bytes: u64,
+) -> Result<ParsedOnnxModel, String> {
     if size_bytes == 0 {
         return Err("invalid onnx file: empty file".to_string());
     }
@@ -703,7 +704,7 @@ fn parse_model_file(path: &Path) -> Result<(u64, ParsedOnnxModel), String> {
         tensors: Vec::new(),
     };
 
-    let mut sw = StreamWire::new(file, size_bytes);
+    let mut sw = StreamWire::new(reader, size_bytes);
     let mut saw_graph = false;
     while sw.pos < size_bytes {
         let (field, wt) = sw.read_tag(size_bytes)?;
@@ -741,6 +742,16 @@ fn parse_model_file(path: &Path) -> Result<(u64, ParsedOnnxModel), String> {
             return Err(format!("invalid onnx ir_version: {ir}"));
         }
     }
+    Ok(model)
+}
+
+fn parse_model_file(path: &Path) -> Result<(u64, ParsedOnnxModel), String> {
+    let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?
+        .len();
+    let model = parse_model_stream(file, size_bytes)?;
     Ok((size_bytes, model))
 }
 
@@ -1131,9 +1142,13 @@ fn build_model_metadata(model: &ParsedOnnxModel) -> BTreeMap<String, String> {
     meta
 }
 
-pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
-    let (size_bytes, mut model) = parse_model_file(path)?;
-
+fn build_report_from_model(
+    mut model: ParsedOnnxModel,
+    display_path: &str,
+    size_bytes: u64,
+    local_path: Option<&Path>,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
     let metadata = build_model_metadata(&model);
     let format = match model.ir_version {
         Some(ir) => format!("onnx (ir v{ir})"),
@@ -1178,7 +1193,11 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     let truncated = total_matched.saturating_sub(show_count);
 
     let mut stats_file = if opts.with_stats {
-        Some(File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?)
+        if let Some(p) = local_path {
+            Some(File::open(p).map_err(|e| format!("failed to open '{}': {e}", p.display()))?)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1186,10 +1205,26 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     let mut tensors = Vec::with_capacity(show_count);
     for t in matched.into_iter().take(show_count) {
         if opts.verify_integrity {
-            verify_tensor_integrity(path, &t, &mut anomalies);
+            if let Some(p) = local_path {
+                verify_tensor_integrity(p, &t, &mut anomalies);
+            } else if let TensorDataSource::RawFile { len, .. } = &t.source {
+                if let Some(elem_size) = dtype_byte_size(&t.dtype) {
+                    let expected = t.numel.saturating_mul(elem_size as u64);
+                    if *len != expected {
+                        anomalies.push(Anomaly {
+                            severity: Severity::Error,
+                            code: "size_mismatch".to_string(),
+                            target: t.name.clone(),
+                            message: format!(
+                                "expected {expected} raw_data bytes for shape/dtype, got {len}"
+                            ),
+                        });
+                    }
+                }
+            }
         }
-        let stats = if let Some(ref mut f) = stats_file {
-            let s = compute_tensor_stats(path, f, &t, opts.max_elements);
+        let stats = if let (Some(p), Some(ref mut f)) = (local_path, &mut stats_file) {
+            let s = compute_tensor_stats(p, f, &t, opts.max_elements);
             if let Some(ref st) = s {
                 detect_numeric_anomalies(&t.name, st, &mut anomalies);
             }
@@ -1216,14 +1251,18 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
         .first()
         .map(|t| t.name.clone())
         .unwrap_or_else(|| "<tensor>".to_string());
-    let hints = vec![
-        format!("xpeek stats {} --filter \"{}\"", path.display(), first_name),
-        format!("xpeek slice {} \"{}\"", path.display(), first_name),
-        format!("xpeek check {}", path.display()),
-    ];
+    let hints = if local_path.is_some() {
+        vec![
+            format!("xpeek stats {display_path} --filter \"{first_name}\""),
+            format!("xpeek slice {display_path} \"{first_name}\""),
+            format!("xpeek check {display_path}"),
+        ]
+    } else {
+        vec![format!("xpeek {display_path} --group")]
+    };
 
     Ok(InspectReport {
-        path: path.display().to_string(),
+        path: display_path.to_string(),
         format,
         size_bytes,
         elapsed_ms: 0.0,
@@ -1240,6 +1279,46 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
         anomalies,
         next_hints: hints,
     })
+}
+
+pub fn inspect_stream<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    display_path: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let model = parse_model_stream(reader, file_len)?;
+    build_report_from_model(model, display_path, file_len, None, opts)
+}
+
+pub fn load_for_diff_stream<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    let mut model = parse_model_stream(reader, file_len)?;
+    model.tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    let out = model
+        .tensors
+        .into_iter()
+        .map(|t| NamedTensorData {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            values: None,
+        })
+        .collect();
+    Ok(("onnx".to_string(), out))
+}
+
+pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
+    let (size_bytes, model) = parse_model_file(path)?;
+    build_report_from_model(
+        model,
+        &path.display().to_string(),
+        size_bytes,
+        Some(path),
+        opts,
+    )
 }
 
 fn verify_tensor_integrity(model_path: &Path, t: &ParsedOnnxTensor, anomalies: &mut Vec<Anomaly>) {
