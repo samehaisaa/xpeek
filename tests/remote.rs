@@ -806,6 +806,19 @@ fn hf_uri_discovery_offline_guard_and_non_range_refusal() {
         "/acme/tiny/resolve/main/model.safetensors".into(),
         st_bytes.clone(),
     );
+    routes.insert(
+        "/acme/tiny/resolve/main/config.json".into(),
+        serde_json::json!({
+            "model_type": "llama",
+            "num_hidden_layers": 4,
+            "hidden_size": 256,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 8192
+        })
+        .to_string()
+        .into_bytes(),
+    );
     routes.insert("/acme/tiny/resolve/v2/model.safetensors".into(), st_bytes);
     routes.insert("/api/models/acme/quants/tree/main".into(), tree_multi_gguf);
     routes.insert("/no-range.safetensors".into(), vec![0u8; 64]);
@@ -817,9 +830,18 @@ fn hf_uri_discovery_offline_guard_and_non_range_refusal() {
     let prev_endpoint = std::env::var("HF_ENDPOINT").ok();
     std::env::set_var("HF_ENDPOINT", srv.base_url());
 
-    // 1. hf://acme/tiny auto-inspects single model.safetensors
+    // 1. hf://acme/tiny auto-inspects single model.safetensors + sibling config.json
     let rep = inspect_path(Path::new("hf://acme/tiny"), &InspectOptions::default()).unwrap();
     assert_eq!(rep.format, "safetensors");
+    let ms = rep
+        .model_summary
+        .as_ref()
+        .expect("expected remote config.json model_summary");
+    assert_eq!(ms.arch, "llama");
+    assert_eq!(ms.attention, "GQA 4:1");
+    let rendered = render_inspect_with_opts(&rep, OutputMode::Human, RenderOptions::default());
+    assert!(rendered.contains("Arch:"), "rendered:\n{rendered}");
+    assert!(rendered.contains("VRAM:"), "rendered:\n{rendered}");
     if let ArtifactPayload::TensorTree { tensor_count, .. } = &rep.payload {
         assert_eq!(*tensor_count, 1);
     } else {

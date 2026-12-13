@@ -309,10 +309,12 @@ pub fn inspect_bytes(
     let mut total_weight_bytes = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tensor_numels: Vec<(String, u64)> = Vec::with_capacity(all_tensors.len());
     let mut filtered = Vec::new();
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
         total_weight_bytes = total_weight_bytes.saturating_add(t.nbytes);
+        tensor_numels.push((t.name.clone(), t.numel));
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
         *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
         if let Some(m) = &matcher {
@@ -323,14 +325,18 @@ pub fn inspect_bytes(
         filtered.push(t);
     }
 
-    let vram_est = estimate_gguf_vram(
+    let eff_weight_bytes = if total_weight_bytes > 0 {
+        total_weight_bytes
+    } else {
+        size_bytes
+    };
+    let model_summary = crate::model_meta::summarize_gguf_metadata(
         &metadata,
-        if total_weight_bytes > 0 {
-            total_weight_bytes
-        } else {
-            size_bytes
-        },
+        eff_weight_bytes,
+        total_params,
+        &tensor_numels,
     );
+    let vram_est = estimate_gguf_vram(&metadata, eff_weight_bytes);
 
     let total_matched = filtered.len();
     let show = if opts.limit == 0 {
@@ -366,6 +372,8 @@ pub fn inspect_bytes(
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary,
+        lora_summary: None,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,

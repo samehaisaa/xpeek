@@ -613,9 +613,13 @@ pub fn inspect_pytorch_zip(
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut all_tensor_numels: Vec<(String, u64)> = Vec::with_capacity(all_tensors.len());
+    let mut all_tensor_shapes: Vec<(String, Vec<u64>)> = Vec::with_capacity(all_tensors.len());
     let mut matched = Vec::new();
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
+        all_tensor_numels.push((t.name.clone(), t.numel));
+        all_tensor_shapes.push((t.name.clone(), t.shape.clone()));
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
         *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
         if let Some(m) = &matcher {
@@ -669,12 +673,25 @@ pub fn inspect_pytorch_zip(
         format!("xpeek stats {} --filter \"{}\"", path.display(), first_name),
     ];
 
+    let model_summary = crate::model_meta::load_sibling_config(path).and_then(|cfg| {
+        crate::model_meta::analyze_model_config(&cfg, size_bytes, total_params, &all_tensor_numels)
+    });
+    let adapter_cfg = crate::model_meta::load_sibling_adapter_config(path);
+    let lora_summary = crate::model_meta::build_lora_summary(
+        adapter_cfg.as_deref(),
+        &all_tensor_shapes,
+        Vec::new(),
+        &mut anomalies,
+    );
+
     Ok(InspectReport {
         path: path.display().to_string(),
         format: format!("pytorch-zip (pickle v{})", analysis.protocol),
         size_bytes,
         elapsed_ms: 0.0,
         security: Some(analysis.security),
+        model_summary,
+        lora_summary,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,
@@ -713,9 +730,13 @@ pub fn inspect_pickle_bytes(
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut all_tensor_numels: Vec<(String, u64)> = Vec::with_capacity(all_tensors.len());
+    let mut all_tensor_shapes: Vec<(String, Vec<u64>)> = Vec::with_capacity(all_tensors.len());
     let mut matched = Vec::new();
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
+        all_tensor_numels.push((t.name.clone(), t.numel));
+        all_tensor_shapes.push((t.name.clone(), t.shape.clone()));
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
         *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
         if let Some(m) = &matcher {
@@ -747,12 +768,19 @@ pub fn inspect_pickle_bytes(
         })
         .collect();
 
+    let mut anomalies = Vec::new();
+    let lora_summary =
+        crate::model_meta::build_lora_summary(None, &all_tensor_shapes, Vec::new(), &mut anomalies);
+    let _ = all_tensor_numels;
+
     Ok(InspectReport {
         path: display_path.to_string(),
         format: format!("{format_prefix} (pickle v{})", analysis.protocol),
         size_bytes,
         elapsed_ms: 0.0,
         security: Some(analysis.security),
+        model_summary: None,
+        lora_summary,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,
@@ -762,7 +790,7 @@ pub fn inspect_pickle_bytes(
             tensors,
             truncated,
         },
-        anomalies: Vec::new(),
+        anomalies,
         next_hints: vec![format!("xpeek check {display_path}")],
     })
 }
@@ -820,9 +848,13 @@ pub fn inspect_raw_pickle(path: &Path, opts: &InspectOptions) -> Result<InspectR
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut all_tensor_numels: Vec<(String, u64)> = Vec::with_capacity(all_tensors.len());
+    let mut all_tensor_shapes: Vec<(String, Vec<u64>)> = Vec::with_capacity(all_tensors.len());
     let mut matched = Vec::new();
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
+        all_tensor_numels.push((t.name.clone(), t.numel));
+        all_tensor_shapes.push((t.name.clone(), t.shape.clone()));
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
         *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
         if let Some(m) = &matcher {
@@ -854,12 +886,26 @@ pub fn inspect_raw_pickle(path: &Path, opts: &InspectOptions) -> Result<InspectR
         })
         .collect();
 
+    let mut anomalies = Vec::new();
+    let model_summary = crate::model_meta::load_sibling_config(path).and_then(|cfg| {
+        crate::model_meta::analyze_model_config(&cfg, size_bytes, total_params, &all_tensor_numels)
+    });
+    let adapter_cfg = crate::model_meta::load_sibling_adapter_config(path);
+    let lora_summary = crate::model_meta::build_lora_summary(
+        adapter_cfg.as_deref(),
+        &all_tensor_shapes,
+        Vec::new(),
+        &mut anomalies,
+    );
+
     Ok(InspectReport {
         path: path.display().to_string(),
         format: format!("pickle v{}", analysis.protocol),
         size_bytes,
         elapsed_ms: 0.0,
         security: Some(analysis.security),
+        model_summary,
+        lora_summary,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,
@@ -869,7 +915,7 @@ pub fn inspect_raw_pickle(path: &Path, opts: &InspectOptions) -> Result<InspectR
             tensors,
             truncated,
         },
-        anomalies: Vec::new(),
+        anomalies,
         next_hints: vec![format!("xpeek check {}", path.display())],
     })
 }

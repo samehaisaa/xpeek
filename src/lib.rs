@@ -4,6 +4,7 @@ pub mod formats;
 pub mod git;
 pub mod ir;
 pub mod mcp;
+pub mod model_meta;
 pub mod remote;
 pub mod render;
 pub mod sigv4;

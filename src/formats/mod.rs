@@ -569,6 +569,8 @@ pub fn inspect_directory(dir: &Path, opts: &InspectOptions) -> Result<InspectRep
         size_bytes: total_bytes,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         security,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::Directory {
             total_files,
             total_bytes,
@@ -602,6 +604,8 @@ pub fn inspect_path(path: &Path, opts: &InspectOptions) -> Result<InspectReport,
             size_bytes,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             security: None,
+            model_summary: None,
+            lora_summary: None,
             payload: ArtifactPayload::LfsPointer {
                 oid,
                 size_bytes,

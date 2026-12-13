@@ -149,6 +149,9 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut all_tensor_numels: Vec<(String, u64)> = Vec::with_capacity(raw_tensors.len());
+    let mut all_tensor_shapes: Vec<(String, Vec<u64>)> = Vec::with_capacity(raw_tensors.len());
+    let mut raw_by_name: BTreeMap<String, (usize, usize, String, Vec<u64>)> = BTreeMap::new();
     let mut matched = Vec::new();
     let mut anomalies: Vec<Anomaly> = Vec::new();
 
@@ -160,6 +163,14 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
             .fold(1u64, |acc, d| acc.saturating_mul(d));
         let t_bytes = t.end.saturating_sub(t.start) as u64;
         total_params = total_params.saturating_add(numel);
+        all_tensor_numels.push((t.name.clone(), numel));
+        all_tensor_shapes.push((t.name.clone(), t.shape.clone()));
+        if crate::model_meta::parse_lora_tensor_name(&t.name).is_some() {
+            raw_by_name.insert(
+                t.name.clone(),
+                (t.start, t.end, t.dtype.clone(), t.shape.clone()),
+            );
+        }
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
         *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t_bytes;
         if let Some(m) = &matcher {
@@ -232,6 +243,62 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
         });
     }
 
+    let model_summary = crate::model_meta::load_sibling_config(path).and_then(|cfg| {
+        crate::model_meta::analyze_model_config(&cfg, size_bytes, total_params, &all_tensor_numels)
+    });
+
+    let adapter_cfg_str = crate::model_meta::load_sibling_adapter_config(path);
+    let lora_layers = if (opts.with_stats || opts.verify_integrity) && !raw_by_name.is_empty() {
+        let pairs = crate::model_meta::find_lora_pairs(&all_tensor_shapes);
+        let parsed_cfg = adapter_cfg_str
+            .as_deref()
+            .and_then(crate::model_meta::parse_adapter_config);
+        let alpha = parsed_cfg.as_ref().and_then(|c| c.lora_alpha);
+        let use_rslora = parsed_cfg.as_ref().map(|c| c.use_rslora).unwrap_or(false);
+        let mut metrics = Vec::with_capacity(pairs.len());
+        for (stem, a_name, b_name, r) in pairs {
+            if let (Some((a_s, a_e, a_dt, a_sh)), Some((b_s, b_e, b_dt, b_sh))) =
+                (raw_by_name.get(&a_name), raw_by_name.get(&b_name))
+            {
+                let a_ok = *a_s <= *a_e && data_offset.saturating_add(*a_e) <= mmap.len();
+                let b_ok = *b_s <= *b_e && data_offset.saturating_add(*b_e) <= mmap.len();
+                if !a_ok || !b_ok || a_sh.len() != 2 || b_sh.len() != 2 {
+                    continue;
+                }
+                let d_in = a_sh[1] as usize;
+                let d_out = b_sh[0] as usize;
+                let max_adapter_elems = 64 * 1024 * 1024usize;
+                if r.saturating_mul(d_in) > max_adapter_elems
+                    || d_out.saturating_mul(r) > max_adapter_elems
+                {
+                    continue;
+                }
+                let a_slice = &mmap[data_offset + *a_s..data_offset + *a_e];
+                let b_slice = &mmap[data_offset + *b_s..data_offset + *b_e];
+                if let (Some(a_vals), Some(b_vals)) = (
+                    decode_values_from_raw_bytes(a_slice, a_dt, false, 0),
+                    decode_values_from_raw_bytes(b_slice, b_dt, false, 0),
+                ) {
+                    let scale = crate::model_meta::lora_scaling(r, alpha, use_rslora);
+                    if let Some(m) = crate::model_meta::compute_lora_pair_metrics(
+                        stem, r, d_in, d_out, &a_vals, &b_vals, scale,
+                    ) {
+                        metrics.push(m);
+                    }
+                }
+            }
+        }
+        metrics
+    } else {
+        Vec::new()
+    };
+    let lora_summary = crate::model_meta::build_lora_summary(
+        adapter_cfg_str.as_deref(),
+        &all_tensor_shapes,
+        lora_layers,
+        &mut anomalies,
+    );
+
     let first_name = tensors
         .first()
         .map(|t| t.name.clone())
@@ -247,6 +314,8 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary,
+        lora_summary,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,
@@ -284,6 +353,7 @@ pub(crate) fn build_report_from_header(
     let mut total_params = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut all_tensor_shapes: Vec<(String, Vec<u64>)> = Vec::with_capacity(raw_tensors.len());
     let mut matched = Vec::new();
     let mut anomalies: Vec<Anomaly> = Vec::new();
 
@@ -295,6 +365,7 @@ pub(crate) fn build_report_from_header(
             .fold(1u64, |acc, d| acc.saturating_mul(d));
         let t_bytes = t.end.saturating_sub(t.start) as u64;
         total_params = total_params.saturating_add(numel);
+        all_tensor_shapes.push((t.name.clone(), t.shape.clone()));
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
         *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t_bytes;
         if let Some(m) = &matcher {
@@ -361,12 +432,17 @@ pub(crate) fn build_report_from_header(
         .unwrap_or_else(|| "<tensor>".to_string());
     let hints = vec![format!("xpeek slice {display_path} \"{first_name}\"")];
 
+    let lora_summary =
+        crate::model_meta::build_lora_summary(None, &all_tensor_shapes, Vec::new(), &mut anomalies);
+
     Ok(InspectReport {
         path: display_path.to_string(),
         format: "safetensors".to_string(),
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,
@@ -449,6 +525,8 @@ pub fn inspect_index_str(
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params: 0,
@@ -466,7 +544,19 @@ pub fn inspect_index_str(
 pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    inspect_index_str(&raw, &path.display().to_string(), opts)
+    let mut rep = inspect_index_str(&raw, &path.display().to_string(), opts)?;
+    if let Some(cfg) = crate::model_meta::load_sibling_config(path) {
+        let total_size = if let ArtifactPayload::TensorTree { metadata, .. } = &rep.payload {
+            metadata
+                .get("total_size")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(rep.size_bytes)
+        } else {
+            rep.size_bytes
+        };
+        rep.model_summary = crate::model_meta::analyze_model_config(&cfg, total_size, 0, &[]);
+    }
+    Ok(rep)
 }
 
 pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<String, String> {

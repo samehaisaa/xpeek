@@ -1267,6 +1267,8 @@ fn build_report_from_model(
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,

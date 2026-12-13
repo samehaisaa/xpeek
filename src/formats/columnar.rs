@@ -538,6 +538,8 @@ pub fn inspect_parquet_footer_bytes(
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::Table {
             rows: total_rows,
             rows_exact: true,
@@ -728,6 +730,8 @@ pub fn stats_parquet_reader<R: ChunkReader + 'static>(
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::Table {
             rows: total_rows,
             rows_exact: true,
@@ -885,6 +889,8 @@ pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectRepo
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::Table {
             rows: total_rows,
             rows_exact: true,
@@ -1088,6 +1094,8 @@ pub fn inspect_arrow_ipc(path: &Path, opts: &InspectOptions) -> Result<InspectRe
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::Table {
             rows: total_rows,
             rows_exact,

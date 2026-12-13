@@ -1,6 +1,6 @@
 use crate::ir::{
     collapse_tensor_groups, format_shape, human_bytes, human_count, truncate_tail, ArtifactPayload,
-    DiffReport, InspectReport, SecurityStatus, Severity,
+    DiffReport, InspectReport, LoraSummary, ModelSummary, SecurityStatus, Severity,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -142,6 +142,90 @@ fn format_dtype_breakdown(
         .join(", ")
 }
 
+fn format_ctx_label(ctx: u64) -> String {
+    if ctx >= 1024 && ctx.is_multiple_of(1024) {
+        format!("{}K", ctx / 1024)
+    } else {
+        ctx.to_string()
+    }
+}
+
+fn format_arch_summary(ms: &ModelSummary) -> String {
+    let mut parts = vec![ms.arch.clone(), ms.attention.clone()];
+    match (ms.layers, ms.hidden_size) {
+        (Some(l), Some(h)) => parts.push(format!("{l}L x {h}d")),
+        (Some(l), None) => parts.push(format!("{l}L")),
+        (None, Some(h)) => parts.push(format!("{h}d")),
+        (None, None) => {}
+    }
+    if let Some(ctx) = ms.max_ctx {
+        parts.push(format!("ctx {}", format_ctx_label(ctx)));
+    }
+    if let (Some(ne), Some(ae)) = (ms.num_experts, ms.active_experts) {
+        if let Some(ap) = ms.active_params {
+            parts.push(format!(
+                "MoE {ae}/{ne} ({} active / {} total)",
+                human_count(ap),
+                human_count(ms.total_params)
+            ));
+        } else {
+            parts.push(format!("MoE {ae}/{ne}"));
+        }
+    }
+    parts.join(" | ")
+}
+
+fn format_lora_summary(ls: &LoraSummary) -> String {
+    let mut parts = Vec::new();
+    let mut head = format!("{} r={}", ls.peft_type, ls.rank);
+    if let Some(a) = ls.alpha {
+        if (a - a.round()).abs() < 1e-6 {
+            head.push_str(&format!(", alpha={:.0}", a));
+        } else {
+            head.push_str(&format!(", alpha={a:.2}"));
+        }
+    }
+    if ls.use_rslora {
+        head.push_str(&format!(" (rsLoRA scale={:.2})", ls.scaling));
+    } else {
+        head.push_str(&format!(" (scale={:.2})", ls.scaling));
+    }
+    parts.push(head);
+    if ls.pair_count > 0 {
+        parts.push(format!("{} pairs", ls.pair_count));
+    }
+    if let Some(base) = &ls.base_model {
+        parts.push(format!("base={base}"));
+    }
+    if !ls.target_modules.is_empty() {
+        let shown: Vec<&str> = ls
+            .target_modules
+            .iter()
+            .take(6)
+            .map(String::as_str)
+            .collect();
+        let suffix = if ls.target_modules.len() > 6 {
+            ",.."
+        } else {
+            ""
+        };
+        parts.push(format!("targets={}{suffix}", shown.join(",")));
+    }
+    if let Some(eff) = ls.mean_effective_rank {
+        parts.push(format!("mean_eff_rank={eff:.2}"));
+    }
+    if let Some(mf) = ls.max_frob_norm {
+        parts.push(format!("max_||dW||_F={mf:.4}"));
+    }
+    if ls.dead_layers > 0 {
+        parts.push(format!("dead={}", ls.dead_layers));
+    }
+    if ls.collapsed_layers > 0 {
+        parts.push(format!("collapsed={}", ls.collapsed_layers));
+    }
+    parts.join(" | ")
+}
+
 fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
     let st = Style::new(opts.color);
     let sep = st.dim("|");
@@ -189,8 +273,20 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
             if let Some(fetched) = metadata.get("remote_fetched") {
                 let _ = writeln!(out, "{}   {fetched}", st.dim("Remote:"));
             }
-            if let Some(vram) = metadata.get("vram_est") {
+            if let Some(ms) = &r.model_summary {
+                let _ = writeln!(out, "{}     {}", st.dim("Arch:"), format_arch_summary(ms));
+                let _ = writeln!(
+                    out,
+                    "{}     {}  [fit: {}]",
+                    st.dim("VRAM:"),
+                    ms.vram_line,
+                    st.green(&ms.gpu_fit)
+                );
+            } else if let Some(vram) = metadata.get("vram_est") {
                 let _ = writeln!(out, "{}     {vram}", st.dim("VRAM:"));
+            }
+            if let Some(ls) = &r.lora_summary {
+                let _ = writeln!(out, "{}  {}", st.dim("Adapter:"), format_lora_summary(ls));
             }
             let meta_pairs: Vec<String> = metadata
                 .iter()
@@ -336,8 +432,20 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
             if let Some(fetched) = metadata.get("remote_fetched") {
                 let _ = writeln!(out, "{}   {fetched}", st.dim("Remote:"));
             }
-            if let Some(vram) = metadata.get("vram_est") {
+            if let Some(ms) = &r.model_summary {
+                let _ = writeln!(out, "{}     {}", st.dim("Arch:"), format_arch_summary(ms));
+                let _ = writeln!(
+                    out,
+                    "{}     {}  [fit: {}]",
+                    st.dim("VRAM:"),
+                    ms.vram_line,
+                    st.green(&ms.gpu_fit)
+                );
+            } else if let Some(vram) = metadata.get("vram_est") {
                 let _ = writeln!(out, "{}     {vram}", st.dim("VRAM:"));
+            }
+            if let Some(ls) = &r.lora_summary {
+                let _ = writeln!(out, "{}  {}", st.dim("Adapter:"), format_lora_summary(ls));
             }
             let meta_pairs: Vec<String> = metadata
                 .iter()
@@ -494,6 +602,47 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
         }
     }
 
+    if let Some(ls) = &r.lora_summary {
+        if !ls.layers.is_empty() {
+            let mut sorted: Vec<&_> = ls.layers.iter().collect();
+            sorted.sort_by(|a, b| {
+                b.frob_norm
+                    .partial_cmp(&a.frob_norm)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let show = if opts.limit > 0 {
+                sorted.len().min(opts.limit.min(16))
+            } else {
+                sorted.len()
+            };
+            let hdr = format!(
+                "  {:<40} {:>4} {:>10} {:>10} {:>8} {:>8}",
+                "LoRA Module", "Rank", "||dW||_F", "||dW||_2", "r_stab", "r_eff"
+            );
+            let _ = writeln!(out, "\n{}", st.dim(&hdr));
+            for m in sorted.iter().take(show) {
+                let _ = writeln!(
+                    out,
+                    "  {:<40} {:>4} {:>10.4} {:>10} {:>8} {:>8}",
+                    clip_name(&m.module, 40),
+                    m.rank,
+                    m.frob_norm,
+                    fmt_opt(m.spectral_norm),
+                    fmt_opt(m.stable_rank),
+                    fmt_opt(m.effective_rank),
+                );
+            }
+            let hidden = sorted.len().saturating_sub(show);
+            if hidden > 0 {
+                let _ = writeln!(
+                    out,
+                    "  {}",
+                    st.dim(&format!("... ({hidden} more LoRA modules)"))
+                );
+            }
+        }
+    }
+
     if !r.anomalies.is_empty() {
         let _ = writeln!(
             out,
@@ -554,8 +703,29 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
             if let Some(fetched) = metadata.get("remote_fetched") {
                 let _ = writeln!(out, "remote_fetched: {fetched}");
             }
-            if let Some(vram) = metadata.get("vram_est") {
+            if let Some(ms) = &r.model_summary {
+                let _ = writeln!(out, "arch: {}", format_arch_summary(ms));
+                let _ = writeln!(out, "vram_est: {} (fit: {})", ms.vram_line, ms.gpu_fit);
+            } else if let Some(vram) = metadata.get("vram_est") {
                 let _ = writeln!(out, "vram_est: {vram}");
+            }
+            if let Some(ls) = &r.lora_summary {
+                let _ = writeln!(out, "adapter: {}", format_lora_summary(ls));
+                if !ls.layers.is_empty() {
+                    let _ = writeln!(out, "adapter_layers:");
+                    for m in ls.layers.iter().take(16) {
+                        let _ = writeln!(
+                            out,
+                            "  - {{module: {}, rank: {}, frob: {:.4}, spec: {}, r_stab: {}, r_eff: {}}}",
+                            m.module,
+                            m.rank,
+                            m.frob_norm,
+                            fmt_opt(m.spectral_norm),
+                            fmt_opt(m.stable_rank),
+                            fmt_opt(m.effective_rank),
+                        );
+                    }
+                }
             }
             let other_meta: Vec<(&String, &String)> = metadata
                 .iter()
@@ -638,8 +808,29 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
             if let Some(fetched) = metadata.get("remote_fetched") {
                 let _ = writeln!(out, "remote_fetched: {fetched}");
             }
-            if let Some(vram) = metadata.get("vram_est") {
+            if let Some(ms) = &r.model_summary {
+                let _ = writeln!(out, "arch: {}", format_arch_summary(ms));
+                let _ = writeln!(out, "vram_est: {} (fit: {})", ms.vram_line, ms.gpu_fit);
+            } else if let Some(vram) = metadata.get("vram_est") {
                 let _ = writeln!(out, "vram_est: {vram}");
+            }
+            if let Some(ls) = &r.lora_summary {
+                let _ = writeln!(out, "adapter: {}", format_lora_summary(ls));
+                if !ls.layers.is_empty() {
+                    let _ = writeln!(out, "adapter_layers:");
+                    for m in ls.layers.iter().take(16) {
+                        let _ = writeln!(
+                            out,
+                            "  - {{module: {}, rank: {}, frob: {:.4}, spec: {}, r_stab: {}, r_eff: {}}}",
+                            m.module,
+                            m.rank,
+                            m.frob_norm,
+                            fmt_opt(m.spectral_norm),
+                            fmt_opt(m.stable_rank),
+                            fmt_opt(m.effective_rank),
+                        );
+                    }
+                }
             }
             let other_meta: Vec<(&String, &String)> = metadata
                 .iter()

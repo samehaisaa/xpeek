@@ -227,6 +227,8 @@ pub fn inspect_delimited(
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::Table {
             rows,
             rows_exact,
@@ -323,6 +325,8 @@ pub fn inspect_jsonl(path: &Path, opts: &InspectOptions) -> Result<InspectReport
         size_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::Table {
             rows,
             rows_exact,

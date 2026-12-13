@@ -742,6 +742,52 @@ fn fetch_safetensors_header(
     Ok((parsed, total_size))
 }
 
+fn try_fetch_sibling_json(client: &RemoteClient, base_url: &str, filename: &str) -> Option<String> {
+    let url = sibling_url(base_url, filename);
+    let bytes = client.get_small_bytes(&url, 512 * 1024).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn enrich_remote_model_and_lora(
+    client: &RemoteClient,
+    url: &str,
+    rep: &mut InspectReport,
+    weights_bytes: u64,
+    total_params: u64,
+    tensor_numels: &[(String, u64)],
+    tensor_shapes: &[(String, Vec<u64>)],
+) {
+    // Only probe sibling config.json / adapter_config.json on Hugging Face URLs
+    // (avoids extra requests or invalid signatures on pre-signed S3/GCS/HTTP URLs).
+    let is_hf = matches!(client.auth, RemoteAuth::BearerHf) || url.starts_with(&client.hf_base);
+    if !is_hf {
+        return;
+    }
+    if rep.model_summary.is_none() {
+        if let Some(cfg) = try_fetch_sibling_json(client, url, "config.json") {
+            rep.model_summary = crate::model_meta::analyze_model_config(
+                &cfg,
+                weights_bytes,
+                total_params,
+                tensor_numels,
+            );
+        }
+    }
+    let looks_like_lora = rep.lora_summary.is_some()
+        || url.to_ascii_lowercase().contains("adapter_model")
+        || !crate::model_meta::find_lora_pairs(tensor_shapes).is_empty();
+    if looks_like_lora {
+        if let Some(acfg) = try_fetch_sibling_json(client, url, "adapter_config.json") {
+            rep.lora_summary = crate::model_meta::build_lora_summary(
+                Some(&acfg),
+                tensor_shapes,
+                Vec::new(),
+                &mut rep.anomalies,
+            );
+        }
+    }
+}
+
 fn inspect_remote_safetensors(
     client: &RemoteClient,
     url: &str,
@@ -752,7 +798,36 @@ fn inspect_remote_safetensors(
     if opts.with_stats && !opts.verify_integrity {
         return stats_remote_safetensors(client, url, display, total_size, parsed, opts);
     }
+    let tensor_numels: Vec<(String, u64)> = parsed
+        .tensors
+        .iter()
+        .map(|t| {
+            let n = t
+                .shape
+                .iter()
+                .copied()
+                .fold(1u64, |acc, d| acc.saturating_mul(d));
+            (t.name.clone(), n)
+        })
+        .collect();
+    let tensor_shapes: Vec<(String, Vec<u64>)> = parsed
+        .tensors
+        .iter()
+        .map(|t| (t.name.clone(), t.shape.clone()))
+        .collect();
+    let total_params: u64 = tensor_numels
+        .iter()
+        .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
     let mut rep = build_report_from_header(display, total_size, parsed, opts)?;
+    enrich_remote_model_and_lora(
+        client,
+        url,
+        &mut rep,
+        total_size,
+        total_params,
+        &tensor_numels,
+        &tensor_shapes,
+    );
     attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
     Ok(rep)
 }
@@ -872,6 +947,8 @@ fn stats_remote_safetensors(
         size_bytes: total_size,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,
@@ -1078,6 +1155,8 @@ fn stats_remote_safetensors_index(
         size_bytes: total_size,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::TensorTree {
             tensor_count: total_matched,
             total_params,
@@ -1186,6 +1265,24 @@ fn inspect_remote_safetensors_index(
     }
 
     all_tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    let tensor_numels: Vec<(String, u64)> = all_tensors
+        .iter()
+        .map(|t| {
+            let n = t
+                .shape
+                .iter()
+                .copied()
+                .fold(1u64, |acc, d| acc.saturating_mul(d));
+            (t.name.clone(), n)
+        })
+        .collect();
+    let tensor_shapes: Vec<(String, Vec<u64>)> = all_tensors
+        .iter()
+        .map(|t| (t.name.clone(), t.shape.clone()))
+        .collect();
+    let total_params: u64 = tensor_numels
+        .iter()
+        .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
     combined_meta.insert("shards".to_string(), shard_list.len().to_string());
     let merged = ParsedHeader {
         data_offset: 0,
@@ -1203,6 +1300,15 @@ fn inspect_remote_safetensors_index(
     )?;
     rep.format = format!("safetensors ({} shards)", shard_list.len());
     rep.next_hints = vec![format!("xpeek {display} --group")];
+    enrich_remote_model_and_lora(
+        client,
+        url,
+        &mut rep,
+        total_model_bytes,
+        total_params,
+        &tensor_numels,
+        &tensor_shapes,
+    );
     attach_remote_meta(
         &mut rep,
         client.fetched(),
@@ -2249,6 +2355,8 @@ fn inspect_hf_repo(
         size_bytes: total_bytes,
         elapsed_ms: 0.0,
         security: None,
+        model_summary: None,
+        lora_summary: None,
         payload: ArtifactPayload::Directory {
             total_files,
             total_bytes,

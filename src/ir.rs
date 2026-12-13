@@ -137,6 +137,66 @@ pub enum ArtifactPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ModelSummary {
+    pub arch: String,
+    pub attention: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_ctx: Option<u64>,
+    pub total_params: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_params: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_experts: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_experts: Option<u64>,
+    pub weights_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_bytes_per_tok_fp16: Option<u64>,
+    pub vram_line: String,
+    pub gpu_fit: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoraLayerMetric {
+    pub module: String,
+    pub rank: usize,
+    pub frob_norm: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spectral_norm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stable_rank: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_rank: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoraSummary {
+    pub peft_type: String,
+    pub rank: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
+    pub scaling: f64,
+    pub use_rslora: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_model: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub target_modules: Vec<String>,
+    pub pair_count: usize,
+    pub dead_layers: usize,
+    pub collapsed_layers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_effective_rank: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_frob_norm: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LoraLayerMetric>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct InspectReport {
     pub path: String,
     pub format: String,
@@ -144,6 +204,10 @@ pub struct InspectReport {
     pub elapsed_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityVerdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_summary: Option<ModelSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_summary: Option<LoraSummary>,
     pub payload: ArtifactPayload,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub anomalies: Vec<Anomaly>,
