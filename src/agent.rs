@@ -386,7 +386,7 @@ fn format_catalog() -> Vec<Value> {
             "extensions": [".gguf"],
             "kind": "tensor_tree",
             "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
-            "notes": "GGUF v1/v2/v3 header parser with weights + FP16/Q8_0 KV-cache VRAM and GPU fit; pure-Rust dequantization (q4_0..q8_0, q2_k..q6_k) for local stats/slice/diff, remote block slice, and HF <-> GGUF aligned diff with RoPE Q/K unpermutation."
+            "notes": "GGUF v1/v2/v3 header parser with weights + FP16/Q8_0 KV-cache VRAM, effective BPW, MoE CPU-offload split, chat_template audit/diff, GPU fit; pure-Rust dequantization (q4_0..q8_0, iq4_nl, q2_k..q8_k, iq4_xs) for local stats/slice/diff, remote block slice, and HF <-> GGUF aligned diff with RoPE Q/K unpermutation."
         }),
         json!({
             "id": "tabular",

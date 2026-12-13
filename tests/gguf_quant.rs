@@ -9,10 +9,10 @@ use std::thread::{self, JoinHandle};
 use tempfile::tempdir;
 use xpeek::diff::{diff_paths, DiffOptions, DiffSort};
 use xpeek::formats::gguf_dequant::{
-    decode_gguf_values, dequant_block_q2_k, dequant_block_q3_k, dequant_block_q4_0,
-    dequant_block_q4_1, dequant_block_q4_k, dequant_block_q5_0, dequant_block_q5_1,
-    dequant_block_q5_k, dequant_block_q6_k, dequant_block_q8_0, stats_gguf_tensor,
-    supports_dequant,
+    decode_gguf_values, dequant_block_iq4_nl, dequant_block_iq4_xs, dequant_block_q2_k,
+    dequant_block_q3_k, dequant_block_q4_0, dequant_block_q4_1, dequant_block_q4_k,
+    dequant_block_q5_0, dequant_block_q5_1, dequant_block_q5_k, dequant_block_q6_k,
+    dequant_block_q8_0, dequant_block_q8_k, stats_gguf_tensor, supports_dequant, KVALUES_IQ4NL,
 };
 use xpeek::formats::{inspect_path, slice_tensor_or_table_with_opts, InspectOptions};
 use xpeek::ir::ArtifactPayload;
@@ -893,4 +893,229 @@ fn safetensors_vs_gguf_aligned_diff_rope_sqnr_sort_and_group() {
     assert!(!xpeek::formats::name_align::arch_uses_rope_qk_permute(
         Some("phi3")
     ));
+}
+
+#[test]
+fn gguf_q8_k_iq4_nl_iq4_xs_bit_exact_and_chat_template_diff_plus_sharded_dir_and_drift_curve() {
+    for dt in ["q8_k", "iq4_nl", "iq4_xs"] {
+        assert!(supports_dequant(dt));
+    }
+
+    // 1. q8_k (292 B): f32 d = 0.25, qs[j] = (j % 64) as i8 - 32
+    let mut b_q8_k = [0u8; 292];
+    b_q8_k[0..4].copy_from_slice(&0.25f32.to_le_bytes());
+    for (j, slot) in b_q8_k[4..260].iter_mut().enumerate() {
+        *slot = ((j % 64) as i8 - 32) as u8;
+    }
+    let mut out256 = [0.0f32; 256];
+    dequant_block_q8_k(&b_q8_k, &mut out256);
+    assert_eq!(out256[0], -8.0);
+    assert_eq!(out256[32], 0.0);
+    assert_eq!(out256[63], 7.75);
+
+    // 2. iq4_nl (18 B): f16 d = 0.5, qs[j] = lo=j, hi=15-j
+    let mut b_iq4_nl = [0u8; 18];
+    put_f16(&mut b_iq4_nl[0..2], 0.5);
+    for j in 0..16 {
+        b_iq4_nl[2 + j] = (j as u8) | (((15 - j) as u8) << 4);
+    }
+    let mut out32 = [0.0f32; 32];
+    dequant_block_iq4_nl(&b_iq4_nl, &mut out32);
+    for j in 0..16 {
+        assert_eq!(out32[j], 0.5 * (KVALUES_IQ4NL[j] as f32));
+        assert_eq!(out32[j + 16], 0.5 * (KVALUES_IQ4NL[15 - j] as f32));
+    }
+
+    // 3. iq4_xs (136 B): f16 d = 0.25, 8 6-bit scales exercising both scales_l nibbles and scales_h bits
+    let mut b_iq4_xs = [0u8; 136];
+    put_f16(&mut b_iq4_xs[0..2], 0.25);
+    let ls: [u8; 8] = [34, 30, 40, 20, 48, 16, 60, 4]; // ls - 32 = [2, -2, 8, -12, 16, -16, 28, -28]
+    let mut sh = 0u16;
+    let mut sl = [0u8; 4];
+    for (ib, &sc_val) in ls.iter().enumerate() {
+        sl[ib / 2] |= (sc_val & 0x0F) << (4 * (ib % 2));
+        sh |= (((sc_val >> 4) & 3) as u16) << (2 * ib);
+    }
+    b_iq4_xs[2..4].copy_from_slice(&sh.to_le_bytes());
+    b_iq4_xs[4..8].copy_from_slice(&sl);
+    b_iq4_xs[8] = 0xF0;
+    b_iq4_xs[8 + 7 * 16] = 0x81;
+    dequant_block_iq4_xs(&b_iq4_xs, &mut out256);
+    assert_eq!(out256[0], 0.5 * (KVALUES_IQ4NL[0] as f32));
+    assert_eq!(out256[16], 0.5 * (KVALUES_IQ4NL[15] as f32));
+    assert_eq!(out256[7 * 32], -7.0 * (KVALUES_IQ4NL[1] as f32));
+    assert_eq!(out256[7 * 32 + 16], -7.0 * (KVALUES_IQ4NL[8] as f32));
+
+    // 4. Local sharded SafeTensors directory diff against GGUF (4 layers -> Depth drift curve)
+    //    + GGUF vs GGUF chat_template & special token ID diff notes!
+    let dir = tempdir().unwrap();
+    let hf_dir = dir.path().join("hf_sharded");
+    std::fs::create_dir_all(&hf_dir).unwrap();
+
+    let mut shard1_tensors = Vec::new();
+    let mut shard2_tensors = Vec::new();
+    let mut weight_map = serde_json::Map::new();
+    let mut layer_vals = Vec::new();
+    for l in 0..4usize {
+        let vals: Vec<f32> = (0..32)
+            .map(|i| ((l * 32 + i) as f32 * 0.13).sin() * 0.8 + 0.1)
+            .collect();
+        let name = format!("model.layers.{l}.mlp.down_proj.weight");
+        if l < 2 {
+            shard1_tensors.push((name.clone(), vec![4u64, 8u64], vals.clone()));
+            weight_map.insert(name, serde_json::json!("model-00001-of-00002.safetensors"));
+        } else {
+            shard2_tensors.push((name.clone(), vec![4u64, 8u64], vals.clone()));
+            weight_map.insert(name, serde_json::json!("model-00002-of-00002.safetensors"));
+        }
+        layer_vals.push(vals);
+    }
+    let s1_refs: Vec<(&str, Vec<u64>, Vec<f32>)> = shard1_tensors
+        .iter()
+        .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+        .collect();
+    let s2_refs: Vec<(&str, Vec<u64>, Vec<f32>)> = shard2_tensors
+        .iter()
+        .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+        .collect();
+    std::fs::write(
+        hf_dir.join("model-00001-of-00002.safetensors"),
+        build_safetensors_f32(&s1_refs),
+    )
+    .unwrap();
+    std::fs::write(
+        hf_dir.join("model-00002-of-00002.safetensors"),
+        build_safetensors_f32(&s2_refs),
+    )
+    .unwrap();
+    std::fs::write(
+        hf_dir.join("model.safetensors.index.json"),
+        serde_json::json!({ "weight_map": weight_map }).to_string(),
+    )
+    .unwrap();
+
+    let build_mini_gguf = |tpl: &str, eos: u32, extra_noise: f32| -> Vec<u8> {
+        let mut g = Vec::new();
+        g.extend_from_slice(b"GGUF");
+        g.extend_from_slice(&3u32.to_le_bytes());
+        g.extend_from_slice(&4u64.to_le_bytes());
+        g.extend_from_slice(&7u64.to_le_bytes());
+        push_gguf_kv_str(&mut g, "general.architecture", "llama");
+        push_gguf_kv_u32(&mut g, "llama.block_count", 4);
+        push_gguf_kv_u32(&mut g, "llama.embedding_length", 8);
+        push_gguf_kv_u32(&mut g, "llama.attention.head_count", 2);
+        push_gguf_kv_str(&mut g, "tokenizer.chat_template", tpl);
+        push_gguf_kv_u32(&mut g, "tokenizer.ggml.bos_token_id", 1);
+        push_gguf_kv_u32(&mut g, "tokenizer.ggml.eos_token_id", eos);
+        for l in 0..4u64 {
+            push_gguf_str(&mut g, &format!("blk.{l}.ffn_down.weight"));
+            g.extend_from_slice(&2u32.to_le_bytes());
+            g.extend_from_slice(&8u64.to_le_bytes());
+            g.extend_from_slice(&4u64.to_le_bytes());
+            g.extend_from_slice(&0u32.to_le_bytes()); // f32
+            g.extend_from_slice(&(l * 128).to_le_bytes());
+        }
+        while g.len() % 32 != 0 {
+            g.push(0);
+        }
+        for (l, vals) in layer_vals.iter().enumerate() {
+            for (i, &v) in vals.iter().enumerate() {
+                let delta = if l == 3 && i % 2 == 0 {
+                    0.25 + extra_noise
+                } else {
+                    0.01 * (l as f32 + 1.0)
+                };
+                g.extend_from_slice(&(v + delta).to_le_bytes());
+            }
+        }
+        g
+    };
+
+    let gguf_a = dir.path().join("v1.gguf");
+    let gguf_b = dir.path().join("v2.gguf");
+    std::fs::write(
+        &gguf_a,
+        build_mini_gguf(
+            "{% for m in messages %}<think>{{ m.content }}</think>{% endfor %}",
+            2,
+            0.0,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &gguf_b,
+        build_mini_gguf(
+            "{% for m in messages %}{{ tools }}{{ m.content }}{% endfor %}",
+            9,
+            0.05,
+        ),
+    )
+    .unwrap();
+
+    let rep_g = inspect_path(&gguf_a, &InspectOptions::default()).unwrap();
+    let ms = rep_g.model_summary.as_ref().unwrap();
+    assert!((ms.effective_bpw.unwrap() - 32.0).abs() < 1e-6);
+    let ct = ms.chat_template_summary.as_ref().unwrap();
+    assert!(ct.contains("jinja"), "{ct}");
+    assert!(ct.contains("think"), "{ct}");
+    assert!(ct.contains("bos=1 eos=2"), "{ct}");
+
+    let sharded_diff = diff_paths(
+        &hf_dir,
+        &gguf_a,
+        &DiffOptions {
+            limit: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sharded_diff.entries.len(), 4);
+    assert!(sharded_diff.added.is_empty());
+    assert!(sharded_diff.removed.is_empty());
+    let grouped = render_diff_with_opts(
+        &sharded_diff,
+        OutputMode::Human,
+        RenderOptions {
+            color: false,
+            group: true,
+            limit: 40,
+        },
+    );
+    assert!(grouped.contains("Depth"), "{grouped}");
+    assert!(
+        grouped.contains("model.layers.[0..3].mlp.down_proj.weight"),
+        "{grouped}"
+    );
+    let grouped_agent = render_diff_with_opts(
+        &sharded_diff,
+        OutputMode::Agent,
+        RenderOptions {
+            color: false,
+            group: true,
+            limit: 40,
+        },
+    );
+    assert!(grouped_agent.contains("depth:"), "{grouped_agent}");
+    assert!(
+        grouped_agent.contains("worst_layer: model.layers.3.mlp.down_proj.weight"),
+        "{grouped_agent}"
+    );
+
+    let gguf_diff = diff_paths(&gguf_a, &gguf_b, &DiffOptions::default()).unwrap();
+    assert!(
+        gguf_diff
+            .notes
+            .iter()
+            .any(|n| n.contains("chat_template changed")),
+        "notes: {:?}",
+        gguf_diff.notes
+    );
+    assert!(
+        gguf_diff
+            .notes
+            .iter()
+            .any(|n| n.contains("special token IDs changed")),
+        "notes: {:?}",
+        gguf_diff.notes
+    );
 }

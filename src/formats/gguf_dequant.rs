@@ -2,14 +2,19 @@
 //!
 //! Block layouts and formulas match `llama.cpp` `ggml/src/ggml-quants.c` bit-for-bit:
 //! - Unquantized: `f32`, `f16`, `bf16`, `f64`, `i8`, `i16`, `i32`, `i64`
-//! - Legacy 32-element blocks: `q4_0` (18 B), `q4_1` (20 B), `q5_0` (22 B), `q5_1` (24 B), `q8_0` (34 B)
-//! - K-quants (256-element super-blocks): `q2_k` (84 B), `q3_k` (110 B), `q4_k` (144 B), `q5_k` (176 B), `q6_k` (210 B)
+//! - Legacy 32-element blocks: `q4_0` (18 B), `q4_1` (20 B), `q5_0` (22 B), `q5_1` (24 B), `q8_0` (34 B), `iq4_nl` (18 B)
+//! - K-quants & I-quants (256-element super-blocks): `q2_k` (84 B), `q3_k` (110 B), `q4_k` (144 B), `q5_k` (176 B), `q6_k` (210 B), `q8_k` (292 B), `iq4_xs` (136 B)
 
 use crate::ir::NumericStats;
 use crate::stats::{decode_values_from_raw_bytes, stats_from_raw_bytes, StatsAccumulator};
 
 const QK_LEGACY: usize = 32;
 const QK_K: usize = 256;
+
+/// Non-linear 4-bit quantization centroids from `llama.cpp` (`kvalues_iq4nl`).
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 
 #[inline]
 fn f16_le(bytes: &[u8]) -> f32 {
@@ -25,11 +30,14 @@ pub fn quant_block_geometry(dtype: &str) -> Option<(usize, usize)> {
         "q5_0" => Some((QK_LEGACY, 22)),
         "q5_1" => Some((QK_LEGACY, 24)),
         "q8_0" => Some((QK_LEGACY, 34)),
+        "iq4_nl" => Some((QK_LEGACY, 18)),
         "q2_k" => Some((QK_K, 84)),
         "q3_k" => Some((QK_K, 110)),
         "q4_k" => Some((QK_K, 144)),
         "q5_k" => Some((QK_K, 176)),
         "q6_k" => Some((QK_K, 210)),
+        "q8_k" => Some((QK_K, 292)),
+        "iq4_xs" => Some((QK_K, 136)),
         _ => None,
     }
 }
@@ -298,6 +306,45 @@ pub fn dequant_block_q6_k(block: &[u8], out: &mut [f32; QK_K]) {
     }
 }
 
+pub fn dequant_block_q8_k(block: &[u8], out: &mut [f32; QK_K]) {
+    let d = f32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+    let qs = &block[4..260];
+    for (o, &q) in out.iter_mut().zip(qs.iter()) {
+        *o = d * (q as i8 as f32);
+    }
+}
+
+pub fn dequant_block_iq4_nl(block: &[u8], out: &mut [f32; QK_LEGACY]) {
+    let d = f16_le(&block[0..2]);
+    let qs = &block[2..18];
+    for j in 0..16 {
+        let b = qs[j];
+        out[j] = d * (KVALUES_IQ4NL[(b & 0x0F) as usize] as f32);
+        out[j + 16] = d * (KVALUES_IQ4NL[(b >> 4) as usize] as f32);
+    }
+}
+
+pub fn dequant_block_iq4_xs(block: &[u8], out: &mut [f32; QK_K]) {
+    let d = f16_le(&block[0..2]);
+    let scales_h = u16::from_le_bytes([block[2], block[3]]);
+    let scales_l = &block[4..8];
+    let qs = &block[8..136];
+
+    for ib in 0..8 {
+        let lo = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F;
+        let hi = ((scales_h >> (2 * ib)) & 3) as u8;
+        let ls = (lo | (hi << 4)) as i32;
+        let dl = d * ((ls - 32) as f32);
+        let q = &qs[ib * 16..(ib + 1) * 16];
+        let y_off = ib * 32;
+        for j in 0..16 {
+            let b = q[j];
+            out[y_off + j] = dl * (KVALUES_IQ4NL[(b & 0x0F) as usize] as f32);
+            out[y_off + j + 16] = dl * (KVALUES_IQ4NL[(b >> 4) as usize] as f32);
+        }
+    }
+}
+
 #[inline]
 fn decode_one_block<'a>(
     dtype: &str,
@@ -326,6 +373,10 @@ fn decode_one_block<'a>(
             dequant_block_q8_0(block, buf32);
             Some(&buf32[..])
         }
+        "iq4_nl" => {
+            dequant_block_iq4_nl(block, buf32);
+            Some(&buf32[..])
+        }
         "q2_k" => {
             dequant_block_q2_k(block, buf256);
             Some(&buf256[..])
@@ -344,6 +395,14 @@ fn decode_one_block<'a>(
         }
         "q6_k" => {
             dequant_block_q6_k(block, buf256);
+            Some(&buf256[..])
+        }
+        "q8_k" => {
+            dequant_block_q8_k(block, buf256);
+            Some(&buf256[..])
+        }
+        "iq4_xs" => {
+            dequant_block_iq4_xs(block, buf256);
             Some(&buf256[..])
         }
         _ => None,

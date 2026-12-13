@@ -616,6 +616,14 @@ pub fn load_for_diff(
     path: &Path,
     max_elements: usize,
 ) -> Result<(String, Vec<NamedTensorData>), String> {
+    load_for_diff_filtered(path, max_elements, None)
+}
+
+pub fn load_for_diff_filtered(
+    path: &Path,
+    max_elements: usize,
+    filter: Option<&str>,
+) -> Result<(String, Vec<NamedTensorData>), String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let size_bytes = file
         .metadata()
@@ -630,8 +638,27 @@ pub fn load_for_diff(
         tensors: raw_tensors,
         ..
     } = parse_header(&mmap)?;
-    let mut out = Vec::with_capacity(raw_tensors.len());
-    for t in raw_tensors {
+
+    let matcher = match filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+    let filtered: Vec<RawTensorMeta> = raw_tensors
+        .into_iter()
+        .filter(|t| match &matcher {
+            Some(m) => {
+                m.is_match(&t.name)
+                    || m.is_match(crate::formats::name_align::canonical_tensor_name(&t.name))
+            }
+            None => true,
+        })
+        .collect();
+
+    let decode_one = |t: &RawTensorMeta| -> NamedTensorData {
         let bounds_ok = t.start <= t.end
             && data_offset
                 .checked_add(t.end)
@@ -647,12 +674,100 @@ pub fn load_for_diff(
         } else {
             None
         };
-        out.push(NamedTensorData {
-            name: t.name,
-            shape: t.shape,
-            dtype: t.dtype,
+        NamedTensorData {
+            name: t.name.clone(),
+            shape: t.shape.clone(),
+            dtype: t.dtype.clone(),
             values,
-        });
-    }
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    let out: Vec<NamedTensorData> = if filtered.len() >= 8 && workers > 1 {
+        let chunk_size = filtered.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = filtered
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || chunk.iter().map(decode_one).collect::<Vec<_>>()))
+                .collect();
+            let mut merged = Vec::with_capacity(filtered.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        })
+    } else {
+        filtered.iter().map(decode_one).collect()
+    };
     Ok(("safetensors".to_string(), out))
+}
+
+pub fn load_index_for_diff(
+    index_path: &Path,
+    max_elements: usize,
+    filter: Option<&str>,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    let raw = std::fs::read_to_string(index_path)
+        .map_err(|e| format!("failed to read '{}': {e}", index_path.display()))?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid index JSON: {e}"))?;
+    let weight_map = val
+        .get("weight_map")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| "missing weight_map in safetensors index".to_string())?;
+    let base_dir = index_path.parent().unwrap_or_else(|| Path::new("."));
+
+    let matcher = match filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
+    let mut shards_needed: BTreeMap<String, std::collections::HashSet<String>> = BTreeMap::new();
+    for (tname, shard_val) in weight_map {
+        let Some(shard) = shard_val.as_str() else {
+            continue;
+        };
+        if let Some(m) = &matcher {
+            if !m.is_match(tname)
+                && !m.is_match(crate::formats::name_align::canonical_tensor_name(tname))
+            {
+                continue;
+            }
+        }
+        shards_needed
+            .entry(shard.to_string())
+            .or_default()
+            .insert(tname.clone());
+    }
+
+    let shard_list: Vec<(String, std::collections::HashSet<String>)> =
+        shards_needed.into_iter().collect();
+    let shard_count = shard_list.len();
+    let mut out = Vec::new();
+    for (shard_name, wanted_names) in shard_list {
+        let shard_path = base_dir.join(&shard_name);
+        if !shard_path.exists() {
+            return Err(format!(
+                "missing shard '{}' referenced by '{}'",
+                shard_path.display(),
+                index_path.display()
+            ));
+        }
+        let (_, shard_tensors) = load_for_diff_filtered(&shard_path, max_elements, filter)?;
+        for t in shard_tensors {
+            if wanted_names.contains(&t.name) {
+                out.push(t);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((format!("safetensors ({shard_count} shards)"), out))
 }

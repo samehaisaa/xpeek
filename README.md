@@ -60,7 +60,7 @@ One command per file from cold process start on Linux WSL2 (Intel i5-10300H). Py
 | --- | --- | --- | --- |
 | PyTorch | `.pt`, `.pth`, `.ckpt`, `.bin`, `.pkl` | Non-executing pickle v0 to v5 VM, opcode audit including nested `_load_from_bytes`, stats, slice and diff | Yes (ZIP/ZIP64 and legacy `.bin`) |
 | SafeTensors | `.safetensors`, `.safetensors.index.json` | Zero-copy mmap header, shard map, FP8 (`E4M3FN`, `E5M2`), BF16, F16, F32, F64 and integer stats, VRAM and LoRA Gram-matrix effective rank | Yes (single, sharded, slice, stats, diff) |
-| GGUF | `.gguf` | v1 to v3 header metadata, FP16 and Q8_0 KV VRAM math, pure-Rust dequantization (`q4_0` to `q8_0`, `q2_k` to `q6_k`) for stats, slice and diff | Yes (inspect, block slice, diff) |
+| GGUF | `.gguf` | v1 to v3 header metadata, BPW, MoE CPU offload split, chat template audit/diff, FP16/Q8_0 KV VRAM, pure-Rust dequantization (`q4_0` to `q8_0`, `iq4_nl`, `q2_k` to `q8_k`, `iq4_xs`) | Yes (inspect, block slice, diff) |
 | Parquet | `.parquet`, `.pq` | Thrift footer metadata, Zstd, Snappy, Gzip and LZ4 projected slice and stats with row-group pruning, fixed-size float embedding zero-norm checks | Yes (inspect, slice, stats, diff) |
 | ONNX | `.onnx` | Streaming Protobuf wire reader skipping weight payloads, op histogram, graph signatures, external sidecars | Yes (inspect and schema diff) |
 | NumPy | `.npy`, `.npz` | v1 to v3 array headers and streaming `.npz` member peek without full decompression | `.npy` (inspect, slice, diff) |

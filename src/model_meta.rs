@@ -1,5 +1,6 @@
 use crate::ir::{human_bytes, Anomaly, LoraLayerMetric, LoraSummary, ModelSummary, Severity};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -92,14 +93,181 @@ fn format_vram_tiers(
     )
 }
 
-fn is_routed_expert_tensor(name: &str) -> bool {
+pub fn is_routed_expert_tensor(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("shared_expert") || lower.contains("shared_experts") {
+    if lower.contains("shared_expert")
+        || lower.contains("shared_experts")
+        || lower.contains("_shexp")
+    {
         return false;
     }
     lower.contains(".experts.")
         || lower.contains(".block_sparse_moe.experts.")
         || (lower.contains("ffn_") && lower.contains("_exps"))
+        || is_numbered_gguf_expert(&lower)
+}
+
+fn is_numbered_gguf_expert(lower: &str) -> bool {
+    // Matches GGUF per-expert names like `blk.0.ffn_gate.3.weight` (numeric segment after ffn_{gate,up,down}.)
+    for stem in [".ffn_gate.", ".ffn_up.", ".ffn_down."] {
+        if let Some((_, rest)) = lower.split_once(stem) {
+            if let Some((seg, _)) = rest.split_once('.') {
+                if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn compute_effective_bpw(weights_bytes: u64, total_params: u64) -> Option<f64> {
+    if weights_bytes > 0 && total_params > 0 {
+        Some((weights_bytes as f64 * 8.0) / total_params as f64)
+    } else {
+        None
+    }
+}
+
+/// Format an MoE CPU-offload split line (`shared/attn` resident on GPU + `routed experts` offloaded).
+pub fn attach_moe_offload_line(summary: &mut ModelSummary, routed_bytes: u64, is_gguf: bool) {
+    if summary.num_experts.unwrap_or(0) <= 1 || routed_bytes == 0 {
+        return;
+    }
+    let shared_bytes = summary.weights_bytes.saturating_sub(routed_bytes);
+    if shared_bytes == 0 {
+        return;
+    }
+    let gpu_fit_offload =
+        estimate_gpu_fit(shared_bytes, summary.kv_bytes_per_tok_fp16, summary.max_ctx);
+    let hint = if is_gguf {
+        format!("fits {gpu_fit_offload} GPU w/ -ot \".ffn_.*_exps.=CPU\"")
+    } else {
+        format!("shared/attn fits {gpu_fit_offload} GPU")
+    };
+    summary.moe_offload_line = Some(format!(
+        "{} shared/attn + {} routed experts ({hint})",
+        human_bytes(shared_bytes),
+        human_bytes(routed_bytes),
+    ));
+}
+
+/// Compute SHA-256 short digest (12 hex chars) of a raw GGUF `tokenizer.chat_template`.
+pub fn hash_chat_template(template: &str) -> String {
+    let digest = Sha256::digest(template.as_bytes());
+    let mut out = String::with_capacity(12);
+    for b in &digest[..6] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Summarize GGUF `tokenizer.chat_template` capabilities and BOS/EOS token IDs.
+pub fn summarize_chat_template(
+    raw_template: Option<&str>,
+    bos_id: Option<&str>,
+    eos_id: Option<&str>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(tpl) = raw_template {
+        let lower = tpl.to_ascii_lowercase();
+        let is_jinja = tpl.contains("{%") || tpl.contains("{{");
+        let mut caps = Vec::new();
+        if lower.contains("tools") || lower.contains("tool_call") {
+            caps.push("tools");
+        }
+        if lower.contains("<think>")
+            || lower.contains("reasoning_content")
+            || lower.contains("enable_thinking")
+        {
+            caps.push("think");
+        }
+        let kind = if is_jinja { "jinja" } else { "text" };
+        let hash = hash_chat_template(tpl);
+        if caps.is_empty() {
+            parts.push(format!("{kind} | sha256:{hash}"));
+        } else {
+            parts.push(format!("{kind} ({}) | sha256:{hash}", caps.join(", ")));
+        }
+    }
+    let mut tok_parts = Vec::new();
+    if let Some(b) = bos_id {
+        tok_parts.push(format!("bos={b}"));
+    }
+    if let Some(e) = eos_id {
+        tok_parts.push(format!("eos={e}"));
+    }
+    if !tok_parts.is_empty() {
+        parts.push(tok_parts.join(" "));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
+    }
+}
+
+fn is_sub_4bit_quant(dtype: &str) -> bool {
+    matches!(
+        dtype,
+        "q2_k"
+            | "q3_k"
+            | "iq1_s"
+            | "iq1_m"
+            | "iq2_xxs"
+            | "iq2_xs"
+            | "iq2_s"
+            | "iq3_xxs"
+            | "iq3_s"
+            | "tq1_0"
+            | "tq2_0"
+    )
+}
+
+fn is_sensitive_quant_tensor(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "token_embd.weight"
+        || lower == "output.weight"
+        || lower.contains("shared_expert")
+        || lower.contains("_shexp")
+        || lower.contains("ssm_")
+        || lower.contains("mamba")
+        || lower.contains("deltanet")
+        || lower.contains("shortconv")
+        || lower.ends_with("_norm.weight")
+        || lower.ends_with("layernorm.weight")
+}
+
+/// Emit `Warn` anomalies when quantization-sensitive tensors (embeddings, lm_head, shared experts,
+/// norms, or SSM/Mamba state projections) are compressed below 4-bit.
+pub fn audit_gguf_quant_sensitivity(tensors: &[(String, String)], anomalies: &mut Vec<Anomaly>) {
+    let mut flagged = 0usize;
+    let mut overflow = 0usize;
+    for (name, dtype) in tensors {
+        if is_sensitive_quant_tensor(name) && is_sub_4bit_quant(dtype) {
+            if flagged < 4 {
+                anomalies.push(Anomaly {
+                    severity: Severity::Warn,
+                    code: "low_bit_sensitive_tensor".to_string(),
+                    target: name.clone(),
+                    message: format!(
+                        "sensitive tensor quantized below 4-bit ({dtype}); may degrade accuracy or cause loops"
+                    ),
+                });
+                flagged += 1;
+            } else {
+                overflow += 1;
+            }
+        }
+    }
+    if overflow > 0 {
+        anomalies.push(Anomaly {
+            severity: Severity::Warn,
+            code: "low_bit_sensitive_tensor".to_string(),
+            target: "<gguf>".to_string(),
+            message: format!("{overflow} additional sensitive tensor(s) quantized below 4-bit"),
+        });
+    }
 }
 
 fn compute_moe_active_params(
@@ -255,6 +423,7 @@ pub fn analyze_model_config(
 
     let vram_line = format_vram_tiers(weights_bytes, kv_bytes_per_tok_fp16, max_ctx);
     let gpu_fit = estimate_gpu_fit(weights_bytes, kv_bytes_per_tok_fp16, max_ctx);
+    let effective_bpw = compute_effective_bpw(weights_bytes, total_params);
 
     Some(ModelSummary {
         arch,
@@ -267,9 +436,12 @@ pub fn analyze_model_config(
         num_experts,
         active_experts,
         weights_bytes,
+        effective_bpw,
         kv_bytes_per_tok_fp16,
         vram_line,
         gpu_fit,
+        moe_offload_line: None,
+        chat_template_summary: None,
     })
 }
 
@@ -334,6 +506,7 @@ pub fn summarize_gguf_metadata(
 
     let vram_line = format_vram_tiers(weights_bytes, kv_bytes_per_tok_fp16, max_ctx);
     let gpu_fit = estimate_gpu_fit(weights_bytes, kv_bytes_per_tok_fp16, max_ctx);
+    let effective_bpw = compute_effective_bpw(weights_bytes, total_params);
 
     Some(ModelSummary {
         arch,
@@ -346,9 +519,12 @@ pub fn summarize_gguf_metadata(
         num_experts,
         active_experts,
         weights_bytes,
+        effective_bpw,
         kv_bytes_per_tok_fp16,
         vram_line,
         gpu_fit,
+        moe_offload_line: None,
+        chat_template_summary: None,
     })
 }
 

@@ -232,6 +232,30 @@ fn model_config_llama_gqa_deepseek_mla_and_mixtral_moe() {
     assert_eq!(mixtral.active_experts, Some(2));
     assert_eq!(mixtral.active_params, Some(2_350_000));
     assert_eq!(mixtral.gpu_fit, "2x80GB");
+    assert!(mixtral.effective_bpw.is_some());
+
+    // MoE CPU offload split + sensitive low-bit quant audit
+    let mut mixtral_mut = mixtral.clone();
+    xpeek::model_meta::attach_moe_offload_line(&mut mixtral_mut, 80 * 1024 * 1024 * 1024u64, true);
+    let offload = mixtral_mut
+        .moe_offload_line
+        .as_ref()
+        .expect("expected MoE offload line");
+    assert!(offload.contains("10.00 GB shared/attn"), "{offload}");
+    assert!(offload.contains("80.00 GB routed experts"), "{offload}");
+    assert!(offload.contains(".ffn_.*_exps.=CPU"), "{offload}");
+
+    let mut q_anoms = Vec::new();
+    xpeek::model_meta::audit_gguf_quant_sensitivity(
+        &[
+            ("token_embd.weight".into(), "q2_k".into()),
+            ("blk.0.ffn_gate.weight".into(), "q2_k".into()), // non-sensitive, should not flag
+            ("blk.0.ffn_down_shexp.weight".into(), "iq3_s".into()),
+        ],
+        &mut q_anoms,
+    );
+    assert_eq!(q_anoms.len(), 2);
+    assert!(q_anoms.iter().all(|a| a.code == "low_bit_sensitive_tensor"));
 }
 
 #[test]

@@ -4,8 +4,8 @@ use crate::formats::name_align::{
     RopeUnpermuteResult,
 };
 use crate::formats::{
-    detect_format, inspect_path, load_named_tensors, resolve_maybe_lfs, FileFormat, InspectOptions,
-    NamedTensorData,
+    detect_format, inspect_path, load_named_tensors_filtered, resolve_diff_target_path,
+    resolve_maybe_lfs, FileFormat, InspectOptions, NamedTensorData,
 };
 use crate::ir::{ArtifactPayload, DiffReport, TensorDiffEntry};
 use crate::remote::RemoteDiffLoadOpts;
@@ -91,12 +91,14 @@ pub fn diff_paths(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Di
     let is_table_a = if remote_a {
         crate::remote::is_remote_parquet(&raw_a)
     } else {
-        is_table_format(detect_format(path_a)?)
+        let resolved_a = resolve_diff_target_path(path_a)?;
+        is_table_format(detect_format(&resolved_a)?)
     };
     let is_table_b = if remote_b {
         crate::remote::is_remote_parquet(&raw_b)
     } else {
-        is_table_format(detect_format(path_b)?)
+        let resolved_b = resolve_diff_target_path(path_b)?;
+        is_table_format(detect_format(&resolved_b)?)
     };
 
     let mut report = if is_table_a && is_table_b {
@@ -112,15 +114,19 @@ pub fn diff_paths(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Di
 }
 
 fn local_is_gguf(path: &Path) -> bool {
-    let (actual, _) = resolve_maybe_lfs(path);
+    let Ok(resolved) = resolve_diff_target_path(path) else {
+        return false;
+    };
+    let (actual, _) = resolve_maybe_lfs(&resolved);
     matches!(
-        detect_format(&actual).or_else(|_| detect_format(path)),
+        detect_format(&actual).or_else(|_| detect_format(&resolved)),
         Ok(FileFormat::Gguf)
     )
 }
 
 fn local_gguf_meta(path: &Path) -> Option<GgufArchMeta> {
-    let (actual, _) = resolve_maybe_lfs(path);
+    let resolved = resolve_diff_target_path(path).ok()?;
+    let (actual, _) = resolve_maybe_lfs(&resolved);
     read_gguf_arch_meta(&actual)
 }
 
@@ -150,36 +156,90 @@ fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Diff
         max_elements: opts.max_elements,
     };
 
-    let (fmt_a, list_a, meta_a) = if remote_a {
-        let (f, t, n, m) = crate::remote::load_remote_named_tensors_opts(&raw_a, &remote_opts)?;
-        notes.push(format!("side A: {n}"));
-        (f, t, m)
-    } else {
-        let m = if pre_gguf_a {
-            local_gguf_meta(path_a)
-        } else {
-            None
-        };
-        let (f, t) = load_named_tensors(path_a, local_load_max)?;
-        (f, t, m)
-    };
-
-    let (fmt_b, list_b, meta_b) = if remote_b {
-        let (f, t, n, m) = crate::remote::load_remote_named_tensors_opts(&raw_b, &remote_opts)?;
-        notes.push(format!("side B: {n}"));
-        (f, t, m)
-    } else {
-        let m = if pre_gguf_b {
-            local_gguf_meta(path_b)
-        } else {
-            None
-        };
-        let (f, t) = load_named_tensors(path_b, local_load_max)?;
-        (f, t, m)
-    };
+    type LoadedDiffSide = (
+        String,
+        Vec<NamedTensorData>,
+        Option<GgufArchMeta>,
+        Option<String>,
+    );
+    let filter_ref = opts.filter.as_deref();
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let ha = s.spawn(|| -> Result<LoadedDiffSide, String> {
+            if remote_a {
+                let (f, t, n, m) =
+                    crate::remote::load_remote_named_tensors_opts(&raw_a, &remote_opts)?;
+                Ok((f, t, m, Some(format!("side A: {n}"))))
+            } else {
+                let m = if pre_gguf_a {
+                    local_gguf_meta(path_a)
+                } else {
+                    None
+                };
+                let (f, t) = load_named_tensors_filtered(path_a, local_load_max, filter_ref)?;
+                Ok((f, t, m, None))
+            }
+        });
+        let hb = s.spawn(|| -> Result<LoadedDiffSide, String> {
+            if remote_b {
+                let (f, t, n, m) =
+                    crate::remote::load_remote_named_tensors_opts(&raw_b, &remote_opts)?;
+                Ok((f, t, m, Some(format!("side B: {n}"))))
+            } else {
+                let m = if pre_gguf_b {
+                    local_gguf_meta(path_b)
+                } else {
+                    None
+                };
+                let (f, t) = load_named_tensors_filtered(path_b, local_load_max, filter_ref)?;
+                Ok((f, t, m, None))
+            }
+        });
+        (
+            ha.join()
+                .unwrap_or_else(|_| Err("diff side A loader panicked".to_string())),
+            hb.join()
+                .unwrap_or_else(|_| Err("diff side B loader panicked".to_string())),
+        )
+    });
+    let (fmt_a, list_a, meta_a, note_a) = res_a?;
+    let (fmt_b, list_b, meta_b, note_b) = res_b?;
+    if let Some(n) = note_a {
+        notes.push(n);
+    }
+    if let Some(n) = note_b {
+        notes.push(n);
+    }
 
     let is_gguf_a = is_gguf_format(&fmt_a);
     let is_gguf_b = is_gguf_format(&fmt_b);
+    if is_gguf_a && is_gguf_b {
+        if let (Some(ma), Some(mb)) = (&meta_a, &meta_b) {
+            if ma.chat_template_sha256 != mb.chat_template_sha256 {
+                notes.push(format!(
+                    "chat_template changed: {} -> {}",
+                    ma.chat_template_sha256
+                        .as_deref()
+                        .map(|h| format!("sha256:{h}"))
+                        .unwrap_or_else(|| "none".to_string()),
+                    mb.chat_template_sha256
+                        .as_deref()
+                        .map(|h| format!("sha256:{h}"))
+                        .unwrap_or_else(|| "none".to_string()),
+                ));
+            } else if let Some(h) = &ma.chat_template_sha256 {
+                notes.push(format!("chat_template identical (sha256:{h})"));
+            }
+            if ma.bos_token_id != mb.bos_token_id || ma.eos_token_id != mb.eos_token_id {
+                notes.push(format!(
+                    "special token IDs changed: bos={}/eos={} -> bos={}/eos={}",
+                    ma.bos_token_id.as_deref().unwrap_or("-"),
+                    ma.eos_token_id.as_deref().unwrap_or("-"),
+                    mb.bos_token_id.as_deref().unwrap_or("-"),
+                    mb.eos_token_id.as_deref().unwrap_or("-"),
+                ));
+            }
+        }
+    }
     let cross_gguf = is_gguf_a ^ is_gguf_b;
     let align_active = opts.align_names.unwrap_or(cross_gguf);
     if align_active {

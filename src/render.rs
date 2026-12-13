@@ -176,6 +176,11 @@ fn format_arch_summary(ms: &ModelSummary) -> String {
     if let Some(ctx) = ms.max_ctx {
         parts.push(format!("ctx {}", format_ctx_label(ctx)));
     }
+    if let Some(bpw) = ms.effective_bpw {
+        if bpw.is_finite() && bpw > 0.0 && bpw <= 64.0 {
+            parts.push(format!("{bpw:.2} bpw"));
+        }
+    }
     if let (Some(ne), Some(ae)) = (ms.num_experts, ms.active_experts) {
         if let Some(ap) = ms.active_params {
             parts.push(format!(
@@ -297,6 +302,12 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
                     ms.vram_line,
                     st.green(&ms.gpu_fit)
                 );
+                if let Some(offload) = &ms.moe_offload_line {
+                    let _ = writeln!(out, "{}  {offload}", st.dim("Offload:"));
+                }
+                if let Some(tpl) = &ms.chat_template_summary {
+                    let _ = writeln!(out, "{} {tpl}", st.dim("Template:"));
+                }
             } else if let Some(vram) = metadata.get("vram_est") {
                 let _ = writeln!(out, "{}     {vram}", st.dim("VRAM:"));
             }
@@ -456,6 +467,12 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
                     ms.vram_line,
                     st.green(&ms.gpu_fit)
                 );
+                if let Some(offload) = &ms.moe_offload_line {
+                    let _ = writeln!(out, "{}  {offload}", st.dim("Offload:"));
+                }
+                if let Some(tpl) = &ms.chat_template_summary {
+                    let _ = writeln!(out, "{} {tpl}", st.dim("Template:"));
+                }
             } else if let Some(vram) = metadata.get("vram_est") {
                 let _ = writeln!(out, "{}     {vram}", st.dim("VRAM:"));
             }
@@ -721,6 +738,12 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
             if let Some(ms) = &r.model_summary {
                 let _ = writeln!(out, "arch: {}", format_arch_summary(ms));
                 let _ = writeln!(out, "vram_est: {} (fit: {})", ms.vram_line, ms.gpu_fit);
+                if let Some(offload) = &ms.moe_offload_line {
+                    let _ = writeln!(out, "moe_offload: {offload}");
+                }
+                if let Some(tpl) = &ms.chat_template_summary {
+                    let _ = writeln!(out, "chat_template: {tpl}");
+                }
             } else if let Some(vram) = metadata.get("vram_est") {
                 let _ = writeln!(out, "vram_est: {vram}");
             }
@@ -826,6 +849,12 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
             if let Some(ms) = &r.model_summary {
                 let _ = writeln!(out, "arch: {}", format_arch_summary(ms));
                 let _ = writeln!(out, "vram_est: {} (fit: {})", ms.vram_line, ms.gpu_fit);
+                if let Some(offload) = &ms.moe_offload_line {
+                    let _ = writeln!(out, "moe_offload: {offload}");
+                }
+                if let Some(tpl) = &ms.chat_template_summary {
+                    let _ = writeln!(out, "chat_template: {tpl}");
+                }
             } else if let Some(vram) = metadata.get("vram_est") {
                 let _ = writeln!(out, "vram_est: {vram}");
             }
@@ -1041,11 +1070,27 @@ fn render_diff_human(r: &DiffReport, opts: RenderOptions) -> String {
                 total_groups
             };
             let hidden = total_groups.saturating_sub(show);
-            let hdr = format!(
-                "  {:<44} {:>5} {:<13} {:>10} {:>9} {:>9} {:>9}",
-                "Tensor Group", "Count", "Status", "MaxAbs", "WorstCos", "WorstSNR", "MeanSNR"
-            );
-            let _ = writeln!(out, "\n{}", st.dim(&hdr));
+            let has_curve = groups.iter().any(|g| g.drift_curve.is_some());
+            if has_curve {
+                let hdr = format!(
+                    "  {:<44} {:>5} {:<13} {:>10} {:>9} {:>9} {:>9}  {:<8}",
+                    "Tensor Group",
+                    "Count",
+                    "Status",
+                    "MaxAbs",
+                    "WorstCos",
+                    "WorstSNR",
+                    "MeanSNR",
+                    "Depth"
+                );
+                let _ = writeln!(out, "\n{}", st.dim(&hdr));
+            } else {
+                let hdr = format!(
+                    "  {:<44} {:>5} {:<13} {:>10} {:>9} {:>9} {:>9}",
+                    "Tensor Group", "Count", "Status", "MaxAbs", "WorstCos", "WorstSNR", "MeanSNR"
+                );
+                let _ = writeln!(out, "\n{}", st.dim(&hdr));
+            }
             for g in groups.into_iter().take(show) {
                 let count_str = if g.count > 1 {
                     st.yellow(&format!("{:>5}", format!("x{}", g.count)))
@@ -1059,17 +1104,37 @@ fn render_diff_human(r: &DiffReport, opts: RenderOptions) -> String {
                     "fail" | "shape_mismatch" => st.red_bold(&raw_st),
                     _ => raw_st,
                 };
-                let _ = writeln!(
-                    out,
-                    "  {:<44} {} {} {:>10} {:>9} {:>9} {:>9}",
-                    clip_name(&g.pattern, 44),
-                    count_str,
-                    styled_st,
-                    fmt_sci(g.worst_max_abs),
-                    fmt_opt(g.worst_cosine_sim),
-                    fmt_snr(g.worst_snr_db, g.worst_max_abs == Some(0.0)),
-                    fmt_snr(g.mean_snr_db, g.worst_max_abs == Some(0.0)),
-                );
+                if has_curve {
+                    let curve = g
+                        .drift_curve
+                        .as_deref()
+                        .map(|c| st.blue(c))
+                        .unwrap_or_else(|| "-".to_string());
+                    let _ = writeln!(
+                        out,
+                        "  {:<44} {} {} {:>10} {:>9} {:>9} {:>9}  {}",
+                        clip_name(&g.pattern, 44),
+                        count_str,
+                        styled_st,
+                        fmt_sci(g.worst_max_abs),
+                        fmt_opt(g.worst_cosine_sim),
+                        fmt_snr(g.worst_snr_db, g.worst_max_abs == Some(0.0)),
+                        fmt_snr(g.mean_snr_db, g.worst_max_abs == Some(0.0)),
+                        curve,
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {:<44} {} {} {:>10} {:>9} {:>9} {:>9}",
+                        clip_name(&g.pattern, 44),
+                        count_str,
+                        styled_st,
+                        fmt_sci(g.worst_max_abs),
+                        fmt_opt(g.worst_cosine_sim),
+                        fmt_snr(g.worst_snr_db, g.worst_max_abs == Some(0.0)),
+                        fmt_snr(g.mean_snr_db, g.worst_max_abs == Some(0.0)),
+                    );
+                }
             }
             if hidden > 0 {
                 let _ = writeln!(
@@ -1137,9 +1202,16 @@ fn render_diff_agent(r: &DiffReport, opts: RenderOptions) -> String {
         };
         let _ = writeln!(out, "diff_groups:");
         for g in groups.into_iter().take(show) {
+            let mut extra = String::new();
+            if let Some(wl) = &g.worst_layer {
+                extra.push_str(&format!(", worst_layer: {wl}"));
+            }
+            if let Some(curve) = &g.drift_curve {
+                extra.push_str(&format!(", depth: {curve}"));
+            }
             let _ = writeln!(
                 out,
-                "  - {{pattern: {}, count: {}, status: {}, max_abs: {}, worst_cos: {}, worst_snr_db: {}, mean_snr_db: {}}}",
+                "  - {{pattern: {}, count: {}, status: {}, max_abs: {}, worst_cos: {}, worst_snr_db: {}, mean_snr_db: {}{extra}}}",
                 g.pattern,
                 g.count,
                 g.status,

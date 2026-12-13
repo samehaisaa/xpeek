@@ -867,7 +867,17 @@ fn hf_uri_discovery_offline_guard_and_non_range_refusal() {
     {
         assert_eq!(*total_files, 2);
         assert_eq!(entries[0].name, "model-Q4_K_M.gguf");
+        assert!(
+            entries[0].summary.contains("Q4_K_M") && entries[0].summary.contains("fit ~1x8GB"),
+            "summary: {}",
+            entries[0].summary
+        );
         assert_eq!(entries[1].name, "model-Q8_0.gguf");
+        assert!(
+            entries[1].summary.contains("Q8_0") && entries[1].summary.contains("fit ~1x16GB"),
+            "summary: {}",
+            entries[1].summary
+        );
     } else {
         panic!("expected Directory");
     }

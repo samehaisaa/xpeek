@@ -677,23 +677,94 @@ pub struct NamedTensorData {
     pub values: Option<Vec<f64>>,
 }
 
+pub fn resolve_diff_target_path(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    let idx_default = path.join("model.safetensors.index.json");
+    if idx_default.is_file() {
+        return Ok(idx_default);
+    }
+    let mut index_files = Vec::new();
+    let mut st_files = Vec::new();
+    let mut gguf_files = Vec::new();
+    let entries = fs::read_dir(path)
+        .map_err(|e| format!("failed to read directory '{}': {e}", path.display()))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname.ends_with(".safetensors.index.json") {
+            index_files.push(p);
+        } else if fname.ends_with(".safetensors") {
+            st_files.push(p);
+        } else if fname.ends_with(".gguf") {
+            gguf_files.push(p);
+        }
+    }
+    index_files.sort();
+    st_files.sort();
+    gguf_files.sort();
+    if let Some(first) = index_files.into_iter().next() {
+        return Ok(first);
+    }
+    let st_default = path.join("model.safetensors");
+    if st_default.is_file() {
+        return Ok(st_default);
+    }
+    let adapter_default = path.join("adapter_model.safetensors");
+    if adapter_default.is_file() {
+        return Ok(adapter_default);
+    }
+    if st_files.len() == 1 {
+        return Ok(st_files.remove(0));
+    }
+    if gguf_files.len() == 1 {
+        return Ok(gguf_files.remove(0));
+    }
+    Err(format!(
+        "directory '{}' does not contain a single model checkpoint or .safetensors.index.json; pass a specific file",
+        path.display()
+    ))
+}
+
 pub fn load_named_tensors(
     path: &Path,
     max_elements: usize,
 ) -> Result<(String, Vec<NamedTensorData>), String> {
-    let (actual_path, lfs_info) = resolve_maybe_lfs(path);
+    load_named_tensors_filtered(path, max_elements, None)
+}
+
+pub fn load_named_tensors_filtered(
+    path: &Path,
+    max_elements: usize,
+    filter: Option<&str>,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    let resolved = resolve_diff_target_path(path)?;
+    let (actual_path, lfs_info) = resolve_maybe_lfs(&resolved);
     if let Some((_, _, false)) = lfs_info {
         return Err(format!(
             "'{}' is an unfetched Git LFS pointer",
             path.display()
         ));
     }
-    let fmt = detect_format(&actual_path).or_else(|_| detect_format(path))?;
+    let fmt = detect_format(&actual_path).or_else(|_| detect_format(&resolved))?;
     match fmt {
-        FileFormat::Safetensors => safetensors::load_for_diff(&actual_path, max_elements),
+        FileFormat::Safetensors => {
+            safetensors::load_for_diff_filtered(&actual_path, max_elements, filter)
+        }
+        FileFormat::SafetensorsIndex => {
+            safetensors::load_index_for_diff(&actual_path, max_elements, filter)
+        }
         FileFormat::Npy => numpy::load_npy_for_diff(&actual_path, max_elements),
         FileFormat::Npz => numpy::load_npz_for_diff(&actual_path, max_elements),
-        FileFormat::Gguf => gguf::load_for_diff(&actual_path, max_elements),
+        FileFormat::Gguf => gguf::load_for_diff_filtered(&actual_path, max_elements, filter),
         FileFormat::Onnx => onnx::load_for_diff(&actual_path, max_elements),
         FileFormat::PyTorchZip => pytorch::load_pytorch_zip_for_diff(&actual_path, max_elements),
         FileFormat::Pickle => pytorch::load_raw_pickle_for_diff(&actual_path),

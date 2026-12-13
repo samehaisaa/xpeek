@@ -155,9 +155,15 @@ pub struct ModelSummary {
     pub active_experts: Option<u64>,
     pub weights_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_bpw: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_bytes_per_tok_fp16: Option<u64>,
     pub vram_line: String,
     pub gpu_fit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_offload_line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_template_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -258,6 +264,8 @@ pub struct DiffGroup {
     pub mean_snr_db: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worst_layer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_curve: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -530,8 +538,50 @@ fn diff_entry_drift_score(e: &TensorDiffEntry) -> f64 {
     e.max_abs.unwrap_or(0.0)
 }
 
+fn build_layer_drift_sparkline(mut points: Vec<(u64, f64)>) -> Option<String> {
+    const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if points.len() < 4 {
+        return None;
+    }
+    points.sort_by_key(|(idx, _)| *idx);
+    let bins = points.len().min(8);
+    let mut bucket_vals = vec![0.0f64; bins];
+    for (pos, (_, score)) in points.iter().enumerate() {
+        let b = (pos * bins) / points.len();
+        let b = b.min(bins - 1);
+        if *score > bucket_vals[b] {
+            bucket_vals[b] = *score;
+        }
+    }
+    let lo = bucket_vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = bucket_vals
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let span = hi - lo;
+    let s: String = bucket_vals
+        .into_iter()
+        .map(|v| {
+            let level = if span <= 1e-12 {
+                if hi > 0.0 {
+                    3
+                } else {
+                    0
+                }
+            } else {
+                (((v - lo) / span).clamp(0.0, 1.0) * 7.0).round() as usize
+            };
+            SPARK[level.min(7)]
+        })
+        .collect();
+    Some(s)
+}
+
 /// Collapse repeated numeric-indexed diff entries (e.g. `model.layers.[0..31].self_attn.q_proj.weight`)
-/// keeping the worst drift, worst cosine, worst/mean SQNR, and worst layer name per group.
+/// keeping the worst drift, worst cosine, worst/mean SQNR, depth sparkline, and worst layer name per group.
 pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
     type Key = (String, String);
     struct Acc {
@@ -547,6 +597,7 @@ pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
         snr_cnt: usize,
         worst_score: f64,
         worst_layer: Option<String>,
+        depth_points: Vec<(u64, f64)>,
     }
 
     let mut order: Vec<Option<Key>> = Vec::new();
@@ -557,10 +608,14 @@ pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
     for e in entries {
         if let Some((prefix, idx, suffix)) = split_numeric_segment(&e.name) {
             let key = (prefix.clone(), suffix.clone());
+            let has_numeric = e.cosine_sim.is_some() || e.snr_db.is_some() || e.max_abs.is_some();
             let score = diff_entry_drift_score(e);
             if let Some(acc) = grouped.get_mut(&key) {
                 acc.indices.push(idx);
                 acc.raw_names.push(e.name.clone());
+                if has_numeric {
+                    acc.depth_points.push((idx, score));
+                }
                 if diff_status_rank(&e.status) > diff_status_rank(&acc.status) {
                     acc.status = e.status.clone();
                 }
@@ -583,6 +638,10 @@ pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
                 }
             } else {
                 let snr_finite = e.snr_db.filter(|v| v.is_finite());
+                let mut depth_points = Vec::new();
+                if has_numeric {
+                    depth_points.push((idx, score));
+                }
                 order.push(Some(key.clone()));
                 grouped.insert(
                     key,
@@ -599,6 +658,7 @@ pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
                         snr_cnt: usize::from(snr_finite.is_some()),
                         worst_score: score,
                         worst_layer: Some(e.name.clone()),
+                        depth_points,
                     },
                 );
             }
@@ -614,6 +674,7 @@ pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
                 worst_snr_db: snr_finite,
                 mean_snr_db: snr_finite,
                 worst_layer: None,
+                drift_curve: None,
             });
             order.push(None);
             singleton_slots.push(slot);
@@ -638,6 +699,7 @@ pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
                     } else {
                         None
                     };
+                    let drift_curve = build_layer_drift_sparkline(acc.depth_points);
                     out.push(DiffGroup {
                         pattern,
                         count,
@@ -647,6 +709,7 @@ pub fn collapse_diff_groups(entries: &[TensorDiffEntry]) -> Vec<DiffGroup> {
                         worst_snr_db: acc.worst_snr,
                         mean_snr_db,
                         worst_layer: if count > 1 { acc.worst_layer } else { None },
+                        drift_curve,
                     });
                 }
             }

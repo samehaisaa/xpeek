@@ -164,6 +164,7 @@ pub(crate) struct ParsedGguf {
     pub version: u32,
     pub data_offset: u64,
     pub metadata: BTreeMap<String, String>,
+    pub chat_template_raw: Option<String>,
     pub tensors: Vec<RawGgufTensor>,
 }
 
@@ -188,10 +189,15 @@ pub(crate) fn parse_gguf_header(mmap: &[u8]) -> Result<ParsedGguf, String> {
     };
 
     let mut metadata = BTreeMap::new();
+    let mut chat_template_raw: Option<String> = None;
     for _ in 0..kv_count {
         let key = cur.read_str(version)?;
         let vtype = cur.read_u32()?;
         let val = read_kv_value(&mut cur, vtype, version)?;
+        if key == "tokenizer.chat_template" {
+            chat_template_raw = Some(val);
+            continue;
+        }
         // Keep compact, high-signal metadata keys and avoid dumping 128k-entry tokenizer arrays.
         if !key.starts_with("tokenizer.ggml.tokens")
             && !key.starts_with("tokenizer.ggml.merges")
@@ -254,6 +260,7 @@ pub(crate) fn parse_gguf_header(mmap: &[u8]) -> Result<ParsedGguf, String> {
         version,
         data_offset,
         metadata,
+        chat_template_raw,
         tensors,
     })
 }
@@ -329,6 +336,7 @@ pub fn inspect_bytes(
         version,
         data_offset,
         mut metadata,
+        chat_template_raw,
         tensors: all_tensors,
     } = parse_gguf_header(bytes)?;
     let matcher = match &opts.filter {
@@ -342,16 +350,22 @@ pub fn inspect_bytes(
 
     let mut total_params = 0u64;
     let mut total_weight_bytes = 0u64;
+    let mut routed_expert_bytes = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut tensor_numels: Vec<(String, u64)> = Vec::with_capacity(all_tensors.len());
+    let mut tensor_dtypes: Vec<(String, String)> = Vec::with_capacity(all_tensors.len());
     let mut filtered = Vec::new();
     let mut anomalies: Vec<Anomaly> = Vec::new();
 
     for t in all_tensors {
         total_params = total_params.saturating_add(t.numel);
         total_weight_bytes = total_weight_bytes.saturating_add(t.nbytes);
+        if crate::model_meta::is_routed_expert_tensor(&t.name) {
+            routed_expert_bytes = routed_expert_bytes.saturating_add(t.nbytes);
+        }
         tensor_numels.push((t.name.clone(), t.numel));
+        tensor_dtypes.push((t.name.clone(), t.dtype.clone()));
         *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
         *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t.nbytes;
         if let Some(m) = &matcher {
@@ -362,17 +376,33 @@ pub fn inspect_bytes(
         filtered.push(t);
     }
 
+    if opts.verify_integrity {
+        crate::model_meta::audit_gguf_quant_sensitivity(&tensor_dtypes, &mut anomalies);
+    }
+
     let eff_weight_bytes = if total_weight_bytes > 0 {
         total_weight_bytes
     } else {
         size_bytes
     };
-    let model_summary = crate::model_meta::summarize_gguf_metadata(
+    let mut model_summary = crate::model_meta::summarize_gguf_metadata(
         &metadata,
         eff_weight_bytes,
         total_params,
         &tensor_numels,
     );
+    if let Some(ref mut ms) = model_summary {
+        crate::model_meta::attach_moe_offload_line(ms, routed_expert_bytes, true);
+        ms.chat_template_summary = crate::model_meta::summarize_chat_template(
+            chat_template_raw.as_deref(),
+            metadata
+                .get("tokenizer.ggml.bos_token_id")
+                .map(String::as_str),
+            metadata
+                .get("tokenizer.ggml.eos_token_id")
+                .map(String::as_str),
+        );
+    }
     let vram_est = estimate_gguf_vram(&metadata, eff_weight_bytes);
 
     let total_matched = filtered.len();
@@ -561,9 +591,15 @@ pub struct GgufArchMeta {
     pub arch: Option<String>,
     pub head_count: Option<u64>,
     pub head_count_kv: Option<u64>,
+    pub chat_template_sha256: Option<String>,
+    pub bos_token_id: Option<String>,
+    pub eos_token_id: Option<String>,
 }
 
-pub fn extract_gguf_arch_meta(metadata: &BTreeMap<String, String>) -> GgufArchMeta {
+pub fn extract_gguf_arch_meta(
+    metadata: &BTreeMap<String, String>,
+    chat_template_raw: Option<&str>,
+) -> GgufArchMeta {
     let arch = metadata.get("general.architecture").cloned();
     let head_count = arch.as_deref().and_then(|a| {
         metadata
@@ -575,10 +611,16 @@ pub fn extract_gguf_arch_meta(metadata: &BTreeMap<String, String>) -> GgufArchMe
             .get(&format!("{a}.attention.head_count_kv"))
             .and_then(|v| v.parse::<u64>().ok())
     });
+    let chat_template_sha256 = chat_template_raw.map(crate::model_meta::hash_chat_template);
+    let bos_token_id = metadata.get("tokenizer.ggml.bos_token_id").cloned();
+    let eos_token_id = metadata.get("tokenizer.ggml.eos_token_id").cloned();
     GgufArchMeta {
         arch,
         head_count,
         head_count_kv,
+        chat_template_sha256,
+        bos_token_id,
+        eos_token_id,
     }
 }
 
@@ -586,12 +628,23 @@ pub fn read_gguf_arch_meta(path: &Path) -> Option<GgufArchMeta> {
     let file = File::open(path).ok()?;
     let mmap = unsafe { Mmap::map(&file) }.ok()?;
     let parsed = parse_gguf_header(&mmap).ok()?;
-    Some(extract_gguf_arch_meta(&parsed.metadata))
+    Some(extract_gguf_arch_meta(
+        &parsed.metadata,
+        parsed.chat_template_raw.as_deref(),
+    ))
 }
 
 pub fn load_for_diff_bytes(
     bytes: &[u8],
     max_elements: usize,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    load_for_diff_bytes_filtered(bytes, max_elements, None)
+}
+
+pub fn load_for_diff_bytes_filtered(
+    bytes: &[u8],
+    max_elements: usize,
+    filter: Option<&str>,
 ) -> Result<(String, Vec<NamedTensorData>), String> {
     let ParsedGguf {
         version,
@@ -599,36 +652,83 @@ pub fn load_for_diff_bytes(
         tensors,
         ..
     } = parse_gguf_header(bytes)?;
-    let out = tensors
+    let matcher = match filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+    let filtered: Vec<RawGgufTensor> = tensors
         .into_iter()
-        .map(|t| {
-            let values = if supports_dequant(&t.dtype) {
-                let start = data_offset.checked_add(t.offset);
-                let end = start.and_then(|s| s.checked_add(t.nbytes));
-                match (start, end) {
-                    (Some(s), Some(e)) if e <= bytes.len() as u64 => {
-                        let raw = &bytes[s as usize..e as usize];
-                        decode_gguf_values(raw, &t.dtype, t.numel, max_elements)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            NamedTensorData {
-                name: t.name,
-                shape: t.shape,
-                dtype: t.dtype,
-                values,
+        .filter(|t| match &matcher {
+            Some(m) => {
+                m.is_match(&t.name)
+                    || m.is_match(crate::formats::name_align::canonical_tensor_name(&t.name))
             }
+            None => true,
         })
         .collect();
+
+    let decode_one = |t: &RawGgufTensor| -> NamedTensorData {
+        let values = if supports_dequant(&t.dtype) {
+            let start = data_offset.checked_add(t.offset);
+            let end = start.and_then(|s| s.checked_add(t.nbytes));
+            match (start, end) {
+                (Some(s), Some(e)) if e <= bytes.len() as u64 => {
+                    let raw = &bytes[s as usize..e as usize];
+                    decode_gguf_values(raw, &t.dtype, t.numel, max_elements)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        NamedTensorData {
+            name: t.name.clone(),
+            shape: t.shape.clone(),
+            dtype: t.dtype.clone(),
+            values,
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    let out: Vec<NamedTensorData> = if filtered.len() >= 8 && workers > 1 {
+        let chunk_size = filtered.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = filtered
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || chunk.iter().map(decode_one).collect::<Vec<_>>()))
+                .collect();
+            let mut merged = Vec::with_capacity(filtered.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        })
+    } else {
+        filtered.iter().map(decode_one).collect()
+    };
     Ok((format!("gguf v{version}"), out))
 }
 
 pub fn load_for_diff(
     path: &Path,
     max_elements: usize,
+) -> Result<(String, Vec<NamedTensorData>), String> {
+    load_for_diff_filtered(path, max_elements, None)
+}
+
+pub fn load_for_diff_filtered(
+    path: &Path,
+    max_elements: usize,
+    filter: Option<&str>,
 ) -> Result<(String, Vec<NamedTensorData>), String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let size_bytes = file
@@ -639,5 +739,5 @@ pub fn load_for_diff(
         return Err("invalid GGUF file: smaller than 4-byte magic".to_string());
     }
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap failed: {e}"))?;
-    load_for_diff_bytes(&mmap, max_elements)
+    load_for_diff_bytes_filtered(&mmap, max_elements, filter)
 }
