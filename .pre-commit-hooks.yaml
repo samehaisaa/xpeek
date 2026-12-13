@@ -1,0 +1,6 @@
+- id: xpeek-check
+  name: xpeek check
+  description: Check ML checkpoints and datasets for corruption, anomalies and pickle RCE without Python
+  entry: xpeek check --offline
+  language: rust
+  files: \.(pt|pth|ckpt|pkl|safetensors|gguf|onnx|npy|npz|parquet|pq|arrow|ipc|feather|arrows)$

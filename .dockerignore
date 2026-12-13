@@ -1,0 +1,7 @@
+target/
+assets/
+benchmarks/
+examples/
+tests/
+.git/
+.github/
