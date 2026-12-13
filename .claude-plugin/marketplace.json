@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "xpeek",
+  "version": "0.3.0",
+  "description": "Read-only inspection, diffing and security checks for ML checkpoints and datasets",
+  "owner": {
+    "name": "Sameh Aissa"
+  },
+  "plugins": [
+    {
+      "name": "xpeek",
+      "version": "0.3.0",
+      "description": "Inspect, check, slice and diff ML weights and datasets locally or over Range requests without Python",
+      "source": "./"
+    }
+  ]
+}

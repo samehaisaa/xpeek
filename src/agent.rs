@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const EMBEDDED_SKILL_MD: &str = include_str!("../SKILL.md");
+const EMBEDDED_SKILL_MD: &str = include_str!("../skills/xpeek/SKILL.md");
 
 const HOOK_COMMAND: &str = "xpeek hook-read";
 
@@ -42,6 +42,8 @@ globs:
   - \"**/*.pth\"
   - \"**/*.ckpt\"
   - \"**/*.pkl\"
+  - \"**/pytorch_model*.bin\"
+  - \"**/adapter_model*.bin\"
 alwaysApply: false
 ---
 
@@ -52,7 +54,11 @@ Use `xpeek check <file|dir> --agent` for integrity and non-executing PyTorch pic
 /// Strictly checks supported binary ML/data extensions only.
 /// Never matches text or secret files (.env, .txt, .json, .csv, .py, etc.).
 pub fn is_binary_ml_extension(path_str: &str) -> bool {
-    let ext = Path::new(path_str)
+    let path = Path::new(path_str);
+    if crate::formats::is_pytorch_bin_filename(path) {
+        return true;
+    }
+    let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
@@ -362,7 +368,7 @@ fn format_catalog() -> Vec<Value> {
         }),
         json!({
             "id": "pytorch",
-            "extensions": [".pt", ".pth", ".ckpt", ".pkl", ".pickle"],
+            "extensions": [".pt", ".pth", ".ckpt", ".bin", ".pkl", ".pickle"],
             "kind": "tensor_tree",
             "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
             "notes": "Non-executing Pickle v0 to v5 VM with SAFE/WARN/DANGER opcode audit including recursive _load_from_bytes scan; stats, slice and cross-format diff on ZIP checkpoints."

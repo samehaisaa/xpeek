@@ -135,8 +135,18 @@ xpeek init --claude
 xpeek mcp
 ```
 
+You can also install the skill or Claude Code plugin directly from this repository:
+
+```sh
+npx skills add samehaisaa/xpeek
+/plugin marketplace add samehaisaa/xpeek
+/plugin install xpeek@xpeek
+```
+
 `xpeek init` supports `--claude`, `--codex`, `--cursor`, `--gemini`, `--antigravity` and `--all` (with `--dry-run` and `--uninstall`). For Claude Code it installs a `PreToolUse` hook that exits `2` only on supported binary ML extensions and redirects `Read` to `xpeek`, without touching text files or auto-allowing commands. `xpeek mcp` runs a local read-only stdio MCP server exposing inspect, stats, slice, diff and check.
 
 ## License
 
 MIT
+
+<!-- mcp-name: io.github.samehaisaa/xpeek -->

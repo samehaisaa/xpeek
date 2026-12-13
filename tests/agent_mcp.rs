@@ -11,6 +11,8 @@ fn read_hook_redirects_only_supported_binary_extensions() {
         "data/train.parquet",
         "models/llama.safetensors",
         "checkpoints/epoch_3.pt",
+        "checkpoints/pytorch_model.bin",
+        "lora/adapter_model.bin",
         "weights/model.onnx",
         "quant/q4.gguf",
         "arrays/emb.npy",
@@ -38,6 +40,7 @@ fn read_hook_redirects_only_supported_binary_extensions() {
         "config.json",
         "small.csv",
         "notes.txt",
+        "boot/firmware.bin",
     ] {
         let payload = serde_json::json!({
             "tool_name": "Read",
@@ -148,7 +151,10 @@ fn mcp_stdio_roundtrip_inspect_check_and_unknown_method() {
     }
 
     let requests = [
-        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-03-26"}
+        }),
         serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         serde_json::json!({
@@ -179,9 +185,16 @@ fn mcp_stdio_roundtrip_inspect_check_and_unknown_method() {
     // Notification must not produce a response: 6 inputs -> 5 responses
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "xpeek");
     assert_eq!(lines[1]["id"], 2);
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    for t in tools {
+        assert_eq!(t["annotations"]["readOnlyHint"], true);
+        assert_eq!(t["annotations"]["destructiveHint"], false);
+        assert_eq!(t["annotations"]["idempotentHint"], true);
+    }
     assert_eq!(lines[2]["id"], 3);
     assert_eq!(lines[2]["result"]["isError"], false);
     assert!(lines[2]["result"]["content"][0]["text"]
@@ -192,4 +205,48 @@ fn mcp_stdio_roundtrip_inspect_check_and_unknown_method() {
     assert_eq!(lines[3]["result"]["isError"], false);
     assert_eq!(lines[4]["id"], 5);
     assert_eq!(lines[4]["error"]["code"], -32601);
+}
+
+#[test]
+fn plugin_and_registry_manifests_match_package_version() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+
+    let plugin: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".claude-plugin/plugin.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plugin["name"], "xpeek");
+    assert_eq!(plugin["version"], pkg_ver);
+
+    let market: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".claude-plugin/marketplace.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(market["version"], pkg_ver);
+    assert_eq!(market["plugins"][0]["version"], pkg_ver);
+    assert_eq!(market["plugins"][0]["source"], "./");
+
+    let hooks: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("hooks/hooks.json")).unwrap())
+            .unwrap();
+    assert_eq!(hooks["hooks"]["PreToolUse"][0]["matcher"], "Read");
+
+    let mcp_cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(mcp_cfg["mcpServers"]["xpeek"]["command"], "uvx");
+
+    let srv: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("server.json")).unwrap()).unwrap();
+    assert_eq!(srv["name"], "io.github.samehaisaa/xpeek");
+    assert_eq!(srv["version"], pkg_ver);
+    assert_eq!(srv["packages"][0]["version"], pkg_ver);
+
+    assert!(root.join("skills/xpeek/SKILL.md").is_file());
+    assert!(xpeek::formats::is_supported_extension(
+        std::path::Path::new("pytorch_model.bin")
+    ));
+    assert!(!xpeek::formats::is_supported_extension(
+        std::path::Path::new("firmware.bin")
+    ));
 }

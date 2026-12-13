@@ -74,13 +74,34 @@ impl Default for InspectOptions {
     }
 }
 
+pub fn is_pytorch_bin_filename(path: &Path) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !fname.ends_with(".bin") {
+        return false;
+    }
+    fname == "pytorch_model.bin"
+        || fname.starts_with("pytorch_model-")
+        || fname.starts_with("adapter_model")
+        || fname == "model.bin"
+        || fname.starts_with("model-")
+        || fname == "training_args.bin"
+        || fname == "optimizer.bin"
+        || fname == "scheduler.bin"
+        || fname.starts_with("checkpoint")
+        || fname.starts_with("weights")
+}
+
 pub fn is_supported_extension(path: &Path) -> bool {
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if fname.ends_with(".safetensors.index.json") {
+    if fname.ends_with(".safetensors.index.json") || is_pytorch_bin_filename(path) {
         return true;
     }
     let ext = path
@@ -176,6 +197,7 @@ pub fn detect_format(path: &Path) -> Result<FileFormat, String> {
         "gguf" => Ok(FileFormat::Gguf),
         "onnx" => Ok(FileFormat::Onnx),
         "pt" | "pth" | "ckpt" | "pkl" | "pickle" => Ok(FileFormat::Pickle),
+        "bin" if is_pytorch_bin_filename(path) => Ok(FileFormat::Pickle),
         "parquet" | "pq" => Ok(FileFormat::Parquet),
         "arrow" | "ipc" | "feather" | "arrows" => Ok(FileFormat::ArrowIpc),
         "csv" => Ok(FileFormat::Csv),

@@ -571,14 +571,29 @@ fn remote_and_local_gguf_vram_kv_cache_math() {
 
     // Local GGUF check
     let local_rep = inspect_path(&local_path, &InspectOptions::default()).unwrap();
+    let ms = local_rep
+        .model_summary
+        .as_ref()
+        .expect("expected model_summary in GGUF report");
+    assert!(
+        ms.vram_line.contains("+512.00 MB @4K"),
+        "got: {}",
+        ms.vram_line
+    );
+    assert!(
+        ms.vram_line.contains("+1.00 GB @8K"),
+        "got: {}",
+        ms.vram_line
+    );
+    assert!(
+        ms.vram_line.contains("+4.00 GB @32K"),
+        "got: {}",
+        ms.vram_line
+    );
+    assert!(ms.vram_line.contains("fp16 kv"), "got: {}", ms.vram_line);
+    assert!(ms.vram_line.contains("q8_0 kv"), "got: {}", ms.vram_line);
     if let ArtifactPayload::TensorTree { metadata, .. } = &local_rep.payload {
-        let vram = metadata
-            .get("vram_est")
-            .expect("expected vram_est in GGUF metadata");
-        assert!(vram.contains("+512.00 MB @4K"), "got: {vram}");
-        assert!(vram.contains("+1.00 GB @8K"), "got: {vram}");
-        assert!(vram.contains("+4.00 GB @32K"), "got: {vram}");
-        assert!(vram.contains("fp16 kv"), "got: {vram}");
+        assert!(!metadata.contains_key("vram_est"));
     } else {
         panic!("expected TensorTree");
     }

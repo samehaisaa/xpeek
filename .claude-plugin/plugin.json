@@ -1,0 +1,19 @@
+{
+  "name": "xpeek",
+  "version": "0.3.0",
+  "description": "Inspect, check, slice and diff ML weights and datasets locally or over Range requests without Python",
+  "author": {
+    "name": "Sameh Aissa"
+  },
+  "repository": "https://github.com/samehaisaa/xpeek",
+  "license": "MIT",
+  "keywords": [
+    "ml",
+    "safetensors",
+    "gguf",
+    "parquet",
+    "pytorch",
+    "onnx",
+    "mcp"
+  ]
+}

@@ -5,13 +5,36 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    if let Some(req) = params.get("protocolVersion").and_then(|v| v.as_str()) {
+        for &v in SUPPORTED_MCP_PROTOCOL_VERSIONS {
+            if v == req {
+                return v;
+            }
+        }
+    }
+    DEFAULT_MCP_PROTOCOL_VERSION
+}
+
+fn read_only_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+    })
+}
 
 fn tool_definitions() -> Value {
+    let ro = read_only_annotations();
     json!([
         {
             "name": "xpeek_inspect",
-            "description": "Fast header/mmap or remote HTTP Range (hf://, https://, s3://, gs://) metadata inspection of ML and data files or directories (.parquet, .arrow, .safetensors, .pt/.pth/.pkl, .onnx, .npy/.npz, .gguf, .csv/.tsv/.jsonl) with architecture, MoE, MLA, VRAM and LoRA summaries without Python or executing pickle code.",
+            "description": "Fast header/mmap or remote HTTP Range (hf://, https://, s3://, gs://) metadata inspection of ML and data files or directories (.parquet, .arrow, .safetensors, .pt/.pth/.ckpt/.bin/.pkl, .onnx, .npy/.npz, .gguf, .csv/.tsv/.jsonl) with architecture, MoE, MLA, VRAM and LoRA summaries without Python or executing pickle code.",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -29,6 +52,7 @@ fn tool_definitions() -> Value {
         {
             "name": "xpeek_stats",
             "description": "Compute streaming numeric statistics, quantiles, GGUF dequantized stats, LoRA Gram-matrix effective rank, and NaN/Inf/zero/dead-adapter anomalies on local or remote ML/data files.",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -45,6 +69,7 @@ fn tool_definitions() -> Value {
         {
             "name": "xpeek_slice",
             "description": "Safely preview bounded rows or tensor values from local or remote Parquet, Arrow, CSV, JSONL, Safetensors (single or sharded), GGUF (quantized or unquantized), PyTorch ZIP, ONNX, or NumPy files.",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -60,6 +85,7 @@ fn tool_definitions() -> Value {
         {
             "name": "xpeek_diff",
             "description": "Compare schema, shapes, dtypes, and numerical drift (MaxAbs, CosSim, SQNR dB, NormRatio) between two ML/data files, including HF SafeTensors vs GGUF with automatic name/shape/RoPE alignment, worst-first sorting, and grouped layer rollups.",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -83,6 +109,7 @@ fn tool_definitions() -> Value {
         {
             "name": "xpeek_check",
             "description": "Run integrity checks, non-executing PyTorch pickle security audit (including nested _load_from_bytes), ONNX external sidecar validation, GGUF bounds/dequant checks, LoRA dead/collapsed rank checks, and numeric anomaly checks on a file or directory.",
+            "annotations": ro,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -181,7 +208,15 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
             };
             let rep = inspect_path(Path::new(path_s), &opts)?;
             let code = rep.exit_code();
-            let text = render_inspect_with_opts(&rep, OutputMode::Agent, RenderOptions::default());
+            let text = render_inspect_with_opts(
+                &rep,
+                OutputMode::Agent,
+                RenderOptions {
+                    color: false,
+                    group: false,
+                    limit,
+                },
+            );
             Ok((format!("{text}\nexit_code: {code}"), code == 1))
         }
         "xpeek_slice" => {
@@ -297,7 +332,15 @@ fn call_tool(name: &str, args: &Value) -> Result<(String, bool), String> {
             };
             let rep = inspect_path(Path::new(path_s), &opts)?;
             let code = rep.exit_code();
-            let text = render_inspect_with_opts(&rep, OutputMode::Agent, RenderOptions::default());
+            let text = render_inspect_with_opts(
+                &rep,
+                OutputMode::Agent,
+                RenderOptions {
+                    color: false,
+                    group: false,
+                    limit: 0,
+                },
+            );
             Ok((format!("{text}\nexit_code: {code}"), code == 1))
         }
         other => Err(format!("unknown tool '{other}'")),
@@ -315,20 +358,24 @@ fn handle_request(req: &Value) -> Option<Value> {
     let id = id.unwrap();
 
     match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "xpeek",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let proto = negotiate_protocol_version(params);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "xpeek",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
-            }
-        })),
+            }))
+        }
         "ping" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,

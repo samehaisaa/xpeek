@@ -308,15 +308,13 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
                 if let Some(tpl) = &ms.chat_template_summary {
                     let _ = writeln!(out, "{} {tpl}", st.dim("Template:"));
                 }
-            } else if let Some(vram) = metadata.get("vram_est") {
-                let _ = writeln!(out, "{}     {vram}", st.dim("VRAM:"));
             }
             if let Some(ls) = &r.lora_summary {
                 let _ = writeln!(out, "{}  {}", st.dim("Adapter:"), format_lora_summary(ls));
             }
             let meta_pairs: Vec<String> = metadata
                 .iter()
-                .filter(|(k, _)| k.as_str() != "remote_fetched" && k.as_str() != "vram_est")
+                .filter(|(k, _)| k.as_str() != "remote_fetched")
                 .take(8)
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
@@ -458,30 +456,9 @@ fn render_inspect_human(r: &InspectReport, opts: RenderOptions) -> String {
             if let Some(fetched) = metadata.get("remote_fetched") {
                 let _ = writeln!(out, "{}   {fetched}", st.dim("Remote:"));
             }
-            if let Some(ms) = &r.model_summary {
-                let _ = writeln!(out, "{}     {}", st.dim("Arch:"), format_arch_summary(ms));
-                let _ = writeln!(
-                    out,
-                    "{}     {}  [fit: {}]",
-                    st.dim("VRAM:"),
-                    ms.vram_line,
-                    st.green(&ms.gpu_fit)
-                );
-                if let Some(offload) = &ms.moe_offload_line {
-                    let _ = writeln!(out, "{}  {offload}", st.dim("Offload:"));
-                }
-                if let Some(tpl) = &ms.chat_template_summary {
-                    let _ = writeln!(out, "{} {tpl}", st.dim("Template:"));
-                }
-            } else if let Some(vram) = metadata.get("vram_est") {
-                let _ = writeln!(out, "{}     {vram}", st.dim("VRAM:"));
-            }
-            if let Some(ls) = &r.lora_summary {
-                let _ = writeln!(out, "{}  {}", st.dim("Adapter:"), format_lora_summary(ls));
-            }
             let meta_pairs: Vec<String> = metadata
                 .iter()
-                .filter(|(k, _)| k.as_str() != "remote_fetched" && k.as_str() != "vram_est")
+                .filter(|(k, _)| k.as_str() != "remote_fetched")
                 .take(8)
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
@@ -744,8 +721,6 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
                 if let Some(tpl) = &ms.chat_template_summary {
                     let _ = writeln!(out, "chat_template: {tpl}");
                 }
-            } else if let Some(vram) = metadata.get("vram_est") {
-                let _ = writeln!(out, "vram_est: {vram}");
             }
             if let Some(ls) = &r.lora_summary {
                 let _ = writeln!(out, "adapter: {}", format_lora_summary(ls));
@@ -767,7 +742,7 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
             }
             let other_meta: Vec<(&String, &String)> = metadata
                 .iter()
-                .filter(|(k, _)| k.as_str() != "remote_fetched" && k.as_str() != "vram_est")
+                .filter(|(k, _)| k.as_str() != "remote_fetched")
                 .take(8)
                 .collect();
             if !other_meta.is_empty() {
@@ -846,39 +821,9 @@ fn render_inspect_agent(r: &InspectReport, opts: RenderOptions) -> String {
             if let Some(fetched) = metadata.get("remote_fetched") {
                 let _ = writeln!(out, "remote_fetched: {fetched}");
             }
-            if let Some(ms) = &r.model_summary {
-                let _ = writeln!(out, "arch: {}", format_arch_summary(ms));
-                let _ = writeln!(out, "vram_est: {} (fit: {})", ms.vram_line, ms.gpu_fit);
-                if let Some(offload) = &ms.moe_offload_line {
-                    let _ = writeln!(out, "moe_offload: {offload}");
-                }
-                if let Some(tpl) = &ms.chat_template_summary {
-                    let _ = writeln!(out, "chat_template: {tpl}");
-                }
-            } else if let Some(vram) = metadata.get("vram_est") {
-                let _ = writeln!(out, "vram_est: {vram}");
-            }
-            if let Some(ls) = &r.lora_summary {
-                let _ = writeln!(out, "adapter: {}", format_lora_summary(ls));
-                if !ls.layers.is_empty() {
-                    let _ = writeln!(out, "adapter_layers:");
-                    for m in ls.layers.iter().take(16) {
-                        let _ = writeln!(
-                            out,
-                            "  - {{module: {}, rank: {}, frob: {:.4}, spec: {}, r_stab: {}, r_eff: {}}}",
-                            m.module,
-                            m.rank,
-                            m.frob_norm,
-                            fmt_opt(m.spectral_norm),
-                            fmt_opt(m.stable_rank),
-                            fmt_opt(m.effective_rank),
-                        );
-                    }
-                }
-            }
             let other_meta: Vec<(&String, &String)> = metadata
                 .iter()
-                .filter(|(k, _)| k.as_str() != "remote_fetched" && k.as_str() != "vram_est")
+                .filter(|(k, _)| k.as_str() != "remote_fetched")
                 .take(8)
                 .collect();
             if !other_meta.is_empty() {

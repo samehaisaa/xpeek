@@ -1,8 +1,6 @@
 use crate::formats::gguf_dequant::{decode_gguf_values, stats_gguf_tensor, supports_dequant};
 use crate::formats::{InspectOptions, NamedTensorData};
-use crate::ir::{
-    human_bytes, truncate_head, Anomaly, ArtifactPayload, InspectReport, Severity, TensorInfo,
-};
+use crate::ir::{truncate_head, Anomaly, ArtifactPayload, InspectReport, Severity, TensorInfo};
 use crate::stats::detect_numeric_anomalies;
 use globset::Glob;
 use memmap2::Mmap;
@@ -265,67 +263,6 @@ pub(crate) fn parse_gguf_header(mmap: &[u8]) -> Result<ParsedGguf, String> {
     })
 }
 
-fn estimate_gguf_vram(metadata: &BTreeMap<String, String>, weights_bytes: u64) -> Option<String> {
-    if weights_bytes == 0 {
-        return None;
-    }
-    let arch = metadata.get("general.architecture")?;
-    let get_u64 = |suffix: &str| -> Option<u64> {
-        metadata
-            .get(&format!("{arch}.{suffix}"))
-            .and_then(|v| v.parse::<u64>().ok())
-    };
-    let n_layers = get_u64("block_count")?;
-    let n_embd = get_u64("embedding_length")?;
-    let n_heads = get_u64("attention.head_count")?;
-    if n_layers == 0 || n_heads == 0 {
-        return None;
-    }
-    let kv_key = format!("{arch}.attention.head_count_kv");
-    let n_kv_heads = match metadata.get(&kv_key) {
-        Some(raw) => raw.parse::<u64>().ok()?,
-        None => n_heads,
-    };
-    let head_dim_k = get_u64("attention.key_length").unwrap_or(n_embd / n_heads);
-    let head_dim_v = get_u64("attention.value_length").unwrap_or(head_dim_k);
-    if n_kv_heads == 0 || head_dim_k == 0 {
-        return None;
-    }
-    // FP16 KV cache: 2 bytes per scalar across K and V for each layer & KV head.
-    let kv_bytes_per_tok = n_layers
-        .saturating_mul(n_kv_heads)
-        .saturating_mul(head_dim_k.saturating_add(head_dim_v))
-        .saturating_mul(2);
-    if kv_bytes_per_tok == 0 {
-        return None;
-    }
-
-    let max_ctx = get_u64("context_length").unwrap_or(32_768);
-    let mut ctx_tiers: Vec<(u64, String)> = Vec::new();
-    for &(ctx, label) in &[(4096u64, "4K"), (8192u64, "8K"), (32768u64, "32K")] {
-        if ctx <= max_ctx {
-            ctx_tiers.push((ctx, label.to_string()));
-        }
-    }
-    if ctx_tiers.is_empty() && max_ctx > 0 {
-        ctx_tiers.push((max_ctx, format!("{max_ctx}")));
-    }
-    let kv_parts: Vec<String> = ctx_tiers
-        .into_iter()
-        .map(|(ctx, lbl)| {
-            format!(
-                "+{} @{lbl}",
-                human_bytes(kv_bytes_per_tok.saturating_mul(ctx))
-            )
-        })
-        .collect();
-    Some(format!(
-        "{} weights ({} fp16 kv)",
-        human_bytes(weights_bytes),
-        kv_parts.join(", ")
-    ))
-}
-
 pub fn inspect_bytes(
     bytes: &[u8],
     display_path: &str,
@@ -403,7 +340,6 @@ pub fn inspect_bytes(
                 .map(String::as_str),
         );
     }
-    let vram_est = estimate_gguf_vram(&metadata, eff_weight_bytes);
 
     let total_matched = filtered.len();
     let show = if opts.limit == 0 {
@@ -478,9 +414,6 @@ pub fn inspect_bytes(
             })
             .collect();
         metadata = kept;
-    }
-    if let Some(vram) = vram_est {
-        metadata.insert("vram_est".to_string(), vram);
     }
 
     let first_name = tensors

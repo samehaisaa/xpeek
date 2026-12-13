@@ -390,7 +390,8 @@ fn main() -> ExitCode {
             };
             run_inspect_target(file, &opts).map(|r| {
                 let code = r.exit_code();
-                (render_inspect_with_opts(&r, mode, ropts), code)
+                let check_ropts = RenderOptions { limit: 0, ..ropts };
+                (render_inspect_with_opts(&r, mode, check_ropts), code)
             })
         }
         Some(Commands::Textconv { file }) => {
