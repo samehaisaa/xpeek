@@ -1067,14 +1067,8 @@ fn render_diff_human(r: &DiffReport, opts: RenderOptions) -> String {
                     styled_st,
                     fmt_sci(g.worst_max_abs),
                     fmt_opt(g.worst_cosine_sim),
-                    fmt_snr(
-                        g.worst_snr_db,
-                        g.status == "exact" && g.worst_max_abs == Some(0.0)
-                    ),
-                    fmt_snr(
-                        g.mean_snr_db,
-                        g.status == "exact" && g.worst_max_abs == Some(0.0)
-                    ),
+                    fmt_snr(g.worst_snr_db, g.worst_max_abs == Some(0.0)),
+                    fmt_snr(g.mean_snr_db, g.worst_max_abs == Some(0.0)),
                 );
             }
             if hidden > 0 {
@@ -1108,7 +1102,7 @@ fn render_diff_human(r: &DiffReport, opts: RenderOptions) -> String {
                     fmt_sci(e.max_abs),
                     fmt_sci(e.max_rel),
                     fmt_opt(e.cosine_sim),
-                    fmt_snr(e.snr_db, e.status == "exact" && e.max_abs == Some(0.0)),
+                    fmt_snr(e.snr_db, e.max_abs == Some(0.0)),
                     fmt_opt(e.norm_ratio),
                 );
             }
@@ -1151,8 +1145,8 @@ fn render_diff_agent(r: &DiffReport, opts: RenderOptions) -> String {
                 g.status,
                 fmt_sci(g.worst_max_abs),
                 fmt_opt(g.worst_cosine_sim),
-                fmt_snr(g.worst_snr_db, g.status == "exact" && g.worst_max_abs == Some(0.0)),
-                fmt_snr(g.mean_snr_db, g.status == "exact" && g.worst_max_abs == Some(0.0)),
+                fmt_snr(g.worst_snr_db, g.worst_max_abs == Some(0.0)),
+                fmt_snr(g.mean_snr_db, g.worst_max_abs == Some(0.0)),
             );
         }
     } else {
@@ -1164,7 +1158,7 @@ fn render_diff_agent(r: &DiffReport, opts: RenderOptions) -> String {
                 e.status,
                 fmt_sci(e.max_abs),
                 fmt_opt(e.cosine_sim),
-                fmt_snr(e.snr_db, e.status == "exact" && e.max_abs == Some(0.0)),
+                fmt_snr(e.snr_db, e.max_abs == Some(0.0)),
                 fmt_opt(e.norm_ratio),
             );
         }

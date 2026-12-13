@@ -873,4 +873,24 @@ fn safetensors_vs_gguf_aligned_diff_rope_sqnr_sort_and_group() {
     );
     let parsed_json: serde_json::Value = serde_json::from_str(&grouped_json).unwrap();
     assert_eq!(parsed_json["groups"].as_array().unwrap().len(), 2);
+
+    // Verify RoPE permutation architecture table: Llama/Mistral permute (NORM), Qwen2/3/Gemma/Phi3 do not (NEOX).
+    assert!(xpeek::formats::name_align::arch_uses_rope_qk_permute(Some(
+        "llama"
+    )));
+    assert!(xpeek::formats::name_align::arch_uses_rope_qk_permute(Some(
+        "mistral"
+    )));
+    assert!(!xpeek::formats::name_align::arch_uses_rope_qk_permute(
+        Some("qwen2")
+    ));
+    assert!(!xpeek::formats::name_align::arch_uses_rope_qk_permute(
+        Some("qwen3")
+    ));
+    assert!(!xpeek::formats::name_align::arch_uses_rope_qk_permute(
+        Some("gemma2")
+    ));
+    assert!(!xpeek::formats::name_align::arch_uses_rope_qk_permute(
+        Some("phi3")
+    ));
 }

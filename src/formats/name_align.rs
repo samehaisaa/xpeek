@@ -160,18 +160,24 @@ pub fn rope_qk_role(canonical_name: &str) -> Option<RopeRole> {
     }
 }
 
-/// Returns true if the GGUF architecture uses Llama-style interleaved RoPE Q/K row permutation.
+/// Returns true if the GGUF architecture uses Llama-style interleaved RoPE Q/K row permutation
+/// (`GGML_ROPE_TYPE_NORM` in `llama.cpp` `convert_hf_to_gguf.py`).
+///
+/// Architectures using split-half NeoX RoPE (`GGML_ROPE_TYPE_NEOX`: Qwen2/3, Gemma2/3, Phi3,
+/// StarCoder2, OLMo, GPT-NeoX, Falcon) store Q/K rows in HF order without permutation.
 pub fn arch_uses_rope_qk_permute(arch: Option<&str>) -> bool {
     match arch.map(|a| a.to_ascii_lowercase()).as_deref() {
         Some(
-            "llama" | "mistral" | "qwen2" | "qwen3" | "qwen2moe" | "qwen3moe" | "deepseek"
-            | "deepseek2" | "internlm2" | "starcoder2" | "yi" | "baichuan" | "openelm" | "arctic"
-            | "cohere" | "command-r",
+            "llama" | "mistral" | "mixtral" | "deepseek" | "deepseek2" | "internlm2" | "yi"
+            | "baichuan" | "openelm" | "arctic" | "cohere" | "command-r",
         ) => true,
-        // Gemma, Phi3, GPT-NeoX, Falcon use NeoX split-half RoPE (no row permutation in GGUF).
-        Some("gemma" | "gemma2" | "gemma3" | "phi3" | "gptneox" | "falcon" | "gpt2") => false,
-        // Default to true when head_count is present on unknown Llama-derivative architectures.
-        _ => true,
+        Some(
+            "qwen2" | "qwen2moe" | "qwen3" | "qwen3moe" | "qwen2vl" | "gemma" | "gemma2" | "gemma3"
+            | "phi2" | "phi3" | "gptneox" | "falcon" | "gpt2" | "starcoder2" | "olmo" | "olmo2"
+            | "stablelm" | "bloom" | "mpt",
+        ) => false,
+        // Conservative default for unknown architectures: do not blindly permute unless known NORM RoPE.
+        _ => false,
     }
 }
 
