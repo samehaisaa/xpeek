@@ -14,7 +14,8 @@ use arrow_schema::{DataType, Schema, TimeUnit};
 use globset::Glob;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{parquet_to_arrow_schema, ProjectionMask};
-use parquet::file::reader::{FileReader as ParquetFileReader, SerializedFileReader};
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::reader::{ChunkReader, FileReader as ParquetFileReader, SerializedFileReader};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -550,6 +551,231 @@ pub fn inspect_parquet_footer_bytes(
     })
 }
 
+fn select_row_groups_for_rows(meta: &ParquetMetaData, max_rows: usize) -> Vec<usize> {
+    let num_rgs = meta.num_row_groups();
+    if num_rgs == 0 {
+        return Vec::new();
+    }
+    if max_rows == usize::MAX {
+        return (0..num_rgs).collect();
+    }
+    let mut rgs = Vec::new();
+    let mut acc = 0usize;
+    for rg_idx in 0..num_rgs {
+        rgs.push(rg_idx);
+        acc = acc.saturating_add(meta.row_group(rg_idx).num_rows().max(0) as usize);
+        if acc >= max_rows {
+            break;
+        }
+    }
+    rgs
+}
+
+fn check_projected_budget(
+    meta: &ParquetMetaData,
+    schema: &Schema,
+    selected_roots: &[usize],
+    row_groups: &[usize],
+    budget_bytes: Option<u64>,
+) -> Result<(), String> {
+    let Some(cap) = budget_bytes else {
+        return Ok(());
+    };
+    let wanted_names: BTreeSet<&str> = selected_roots
+        .iter()
+        .map(|&idx| schema.field(idx).name().as_str())
+        .collect();
+    let mut est_bytes = 0u64;
+    for &rg_idx in row_groups {
+        let rg = meta.row_group(rg_idx);
+        for c_idx in 0..rg.num_columns() {
+            let col = rg.column(c_idx);
+            if let Some(root) = col.column_descr().path().parts().first() {
+                if wanted_names.contains(root.as_str()) {
+                    est_bytes = est_bytes.saturating_add(col.compressed_size().max(0) as u64);
+                }
+            }
+        }
+    }
+    if est_bytes > cap {
+        return Err(format!(
+            "projected remote parquet column chunks ({}) exceed remaining {} safety budget; narrow columns with --filter <glob>, lower --max-elements, or pass --remote-budget-mb <N>",
+            human_bytes(est_bytes),
+            human_bytes(cap)
+        ));
+    }
+    Ok(())
+}
+
+pub fn stats_parquet_reader<R: ChunkReader + 'static>(
+    reader: R,
+    display_path: &str,
+    size_bytes: u64,
+    opts: &InspectOptions,
+    budget_bytes: Option<u64>,
+) -> Result<InspectReport, String> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
+        .map_err(|e| format!("invalid parquet file '{display_path}': {e}"))?;
+    let meta = builder.metadata().clone();
+    let file_meta = meta.file_metadata();
+    let total_rows = file_meta.num_rows().max(0) as u64;
+    let num_rgs = meta.num_row_groups();
+    let schema = builder.schema().clone();
+
+    let mut codecs: BTreeSet<String> = BTreeSet::new();
+    let mut total_uncompressed = 0u64;
+    for rg_idx in 0..num_rgs {
+        let rg = meta.row_group(rg_idx);
+        for c_idx in 0..rg.num_columns() {
+            let col = rg.column(c_idx);
+            let cname = match col.compression() {
+                parquet::basic::Compression::UNCOMPRESSED => "uncompressed",
+                parquet::basic::Compression::SNAPPY => "snappy",
+                parquet::basic::Compression::GZIP(_) => "gzip",
+                parquet::basic::Compression::LZO => "lzo",
+                parquet::basic::Compression::BROTLI(_) => "brotli",
+                parquet::basic::Compression::LZ4 | parquet::basic::Compression::LZ4_RAW => "lz4",
+                parquet::basic::Compression::ZSTD(_) => "zstd",
+            }
+            .to_string();
+            codecs.insert(cname);
+            total_uncompressed =
+                total_uncompressed.saturating_add(col.uncompressed_size().max(0) as u64);
+        }
+    }
+    let codec_list: Vec<String> = codecs.into_iter().collect();
+    let codec_summary = if codec_list.is_empty() {
+        "none".to_string()
+    } else {
+        codec_list.join("+")
+    };
+    let mut metadata = BTreeMap::new();
+    metadata.insert("row_groups".to_string(), num_rgs.to_string());
+    metadata.insert("compression".to_string(), codec_summary.clone());
+    if total_uncompressed > 0 {
+        metadata.insert("uncompressed".to_string(), human_bytes(total_uncompressed));
+    }
+    if let Some(cb) = file_meta.created_by() {
+        if !cb.trim().is_empty() {
+            metadata.insert("created_by".to_string(), truncate_head(cb.trim(), 60));
+        }
+    }
+
+    let selected = select_columns(&schema, opts.filter.as_deref(), opts.limit)?;
+    let max_rows = if opts.max_elements > 0 {
+        opts.max_elements
+    } else {
+        usize::MAX
+    };
+    let rgs = select_row_groups_for_rows(&meta, max_rows);
+    check_projected_budget(&meta, &schema, &selected, &rgs, budget_bytes)?;
+
+    let mask = ProjectionMask::roots(builder.parquet_schema(), selected.iter().copied());
+    let sampled = (total_rows as usize) > max_rows;
+    let mut reader_builder = builder
+        .with_row_groups(rgs)
+        .with_projection(mask)
+        .with_batch_size(8192);
+    if opts.max_elements > 0 {
+        reader_builder = reader_builder.with_limit(opts.max_elements);
+    }
+    let batch_reader = reader_builder
+        .build()
+        .map_err(|e| format!("failed to build parquet batch reader: {e}"))?;
+
+    let mut trackers: Vec<ArrowColTracker> = selected
+        .iter()
+        .map(|&idx| {
+            let f = schema.field(idx);
+            ArrowColTracker::new(f.name().clone(), f.data_type(), sampled)
+        })
+        .collect();
+    let mut anomalies = Vec::new();
+
+    for batch_res in batch_reader {
+        match batch_res {
+            Ok(batch) => {
+                for (tr, col) in trackers.iter_mut().zip(batch.columns()) {
+                    tr.push_array(col.as_ref(), true);
+                }
+            }
+            Err(e) => {
+                if opts.verify_integrity {
+                    anomalies.push(Anomaly {
+                        severity: Severity::Error,
+                        code: "corrupt_parquet_page".to_string(),
+                        target: display_path.to_string(),
+                        message: format!("failed to decode parquet data page: {e}"),
+                    });
+                    break;
+                } else {
+                    return Err(format!("parquet decode error: {e}"));
+                }
+            }
+        }
+    }
+
+    let columns: Vec<ColumnInfo> = trackers
+        .into_iter()
+        .map(|tr| tr.finish(true, &mut anomalies))
+        .collect();
+    let format = format!("parquet ({codec_summary}, {num_rgs} rg)");
+    let next_hints = vec![format!("xpeek slice {display_path} --head 5")];
+
+    Ok(InspectReport {
+        path: display_path.to_string(),
+        format,
+        size_bytes,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::Table {
+            rows: total_rows,
+            rows_exact: true,
+            cols: schema.fields().len(),
+            metadata,
+            columns,
+            sample_rows: Vec::new(),
+        },
+        anomalies,
+        next_hints,
+    })
+}
+
+pub fn slice_parquet_reader<R: ChunkReader + 'static>(
+    reader: R,
+    selector: Option<&str>,
+    head: usize,
+    budget_bytes: Option<u64>,
+) -> Result<String, String> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
+        .map_err(|e| format!("invalid parquet file: {e}"))?;
+    let schema = builder.schema().clone();
+    let col_indices = resolve_slice_columns(&schema, selector)?;
+    let rgs = select_row_groups_for_rows(builder.metadata(), head.max(1));
+    check_projected_budget(
+        builder.metadata(),
+        &schema,
+        &col_indices,
+        &rgs,
+        budget_bytes,
+    )?;
+
+    let mask = ProjectionMask::roots(builder.parquet_schema(), col_indices.iter().copied());
+    let reader = builder
+        .with_row_groups(rgs)
+        .with_projection(mask)
+        .with_batch_size(head.clamp(1, 4096))
+        .with_limit(head)
+        .build()
+        .map_err(|e| format!("failed to build parquet slice reader: {e}"))?;
+
+    let mut batches = Vec::new();
+    for b in reader {
+        batches.push(b.map_err(|e| format!("parquet read error: {e}"))?);
+    }
+    format_batch_rows(&batches, head)
+}
+
 pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
     let file = File::open(path).map_err(|e| format!("failed to open '{}': {e}", path.display()))?;
     let size_bytes = file
@@ -558,6 +784,10 @@ pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectRepo
         .len();
     if size_bytes < 12 {
         return Err("invalid parquet file: smaller than 12-byte PAR1 header/footer".to_string());
+    }
+
+    if opts.with_stats || opts.verify_integrity {
+        return stats_parquet_reader(file, &path.display().to_string(), size_bytes, opts, None);
     }
 
     // L1: Fast uncompressed Thrift footer read (zero row-group decompression).
@@ -573,7 +803,6 @@ pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectRepo
 
     let mut codecs: BTreeSet<String> = BTreeSet::new();
     let mut total_uncompressed = 0u64;
-    let mut total_compressed = 0u64;
     let mut leaf_nulls: HashMap<String, (u64, usize)> = HashMap::new();
 
     for rg_idx in 0..num_rgs {
@@ -593,7 +822,6 @@ pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectRepo
             codecs.insert(cname);
             total_uncompressed =
                 total_uncompressed.saturating_add(col.uncompressed_size().max(0) as u64);
-            total_compressed = total_compressed.saturating_add(col.compressed_size().max(0) as u64);
             if let Some(root_name) = col.column_descr().path().parts().first() {
                 if let Some(st) = col.statistics() {
                     if let Some(nc) = st.null_count_opt() {
@@ -625,83 +853,25 @@ pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectRepo
     }
 
     let selected = select_columns(&schema, opts.filter.as_deref(), opts.limit)?;
-    let mut anomalies = Vec::new();
-
-    let columns: Vec<ColumnInfo> = if opts.with_stats || opts.verify_integrity {
-        let f2 =
-            File::open(path).map_err(|e| format!("failed to reopen '{}': {e}", path.display()))?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(f2)
-            .map_err(|e| format!("failed to initialize parquet reader: {e}"))?;
-        let mask = ProjectionMask::roots(builder.parquet_schema(), selected.iter().copied());
-        let max_rows = if opts.max_elements > 0 {
-            opts.max_elements
-        } else {
-            usize::MAX
-        };
-        let sampled = (total_rows as usize) > max_rows;
-        let mut reader_builder = builder.with_projection(mask).with_batch_size(8192);
-        if opts.max_elements > 0 {
-            reader_builder = reader_builder.with_limit(opts.max_elements);
-        }
-        let batch_reader = reader_builder
-            .build()
-            .map_err(|e| format!("failed to build parquet batch reader: {e}"))?;
-
-        let mut trackers: Vec<ArrowColTracker> = selected
-            .iter()
-            .map(|&idx| {
-                let f = schema.field(idx);
-                ArrowColTracker::new(f.name().clone(), f.data_type(), sampled)
-            })
-            .collect();
-
-        for batch_res in batch_reader {
-            match batch_res {
-                Ok(batch) => {
-                    for (tr, col) in trackers.iter_mut().zip(batch.columns()) {
-                        tr.push_array(col.as_ref(), true);
-                    }
-                }
-                Err(e) => {
-                    if opts.verify_integrity {
-                        anomalies.push(Anomaly {
-                            severity: Severity::Error,
-                            code: "corrupt_parquet_page".to_string(),
-                            target: path.display().to_string(),
-                            message: format!("failed to decode parquet data page: {e}"),
-                        });
-                        break;
-                    } else {
-                        return Err(format!("parquet decode error: {e}"));
-                    }
-                }
+    let columns: Vec<ColumnInfo> = selected
+        .iter()
+        .map(|&idx| {
+            let f = schema.field(idx);
+            let null_count = leaf_nulls
+                .get(f.name())
+                .filter(|(_, seen)| *seen == num_rgs)
+                .map(|(nc, _)| *nc)
+                .unwrap_or(0);
+            ColumnInfo {
+                name: f.name().clone(),
+                dtype: fmt_arrow_type(f.data_type()),
+                null_count,
+                unique_sample: None,
+                stats: None,
+                top_values: Vec::new(),
             }
-        }
-        trackers
-            .into_iter()
-            .map(|tr| tr.finish(true, &mut anomalies))
-            .collect()
-    } else {
-        selected
-            .iter()
-            .map(|&idx| {
-                let f = schema.field(idx);
-                let null_count = leaf_nulls
-                    .get(f.name())
-                    .filter(|(_, seen)| *seen == num_rgs)
-                    .map(|(nc, _)| *nc)
-                    .unwrap_or(0);
-                ColumnInfo {
-                    name: f.name().clone(),
-                    dtype: fmt_arrow_type(f.data_type()),
-                    null_count,
-                    unique_sample: None,
-                    stats: None,
-                    top_values: Vec::new(),
-                }
-            })
-            .collect()
-    };
+        })
+        .collect();
 
     let format = format!("parquet ({codec_summary}, {num_rgs} rg)");
     let next_hints = vec![
@@ -723,7 +893,7 @@ pub fn inspect_parquet(path: &Path, opts: &InspectOptions) -> Result<InspectRepo
             columns,
             sample_rows: Vec::new(),
         },
-        anomalies,
+        anomalies: Vec::new(),
         next_hints,
     })
 }
@@ -737,23 +907,7 @@ pub fn slice_parquet(path: &Path, selector: Option<&str>, head: usize) -> Result
     if size_bytes < 12 {
         return Err("invalid parquet file: smaller than 12-byte PAR1 header/footer".to_string());
     }
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|e| format!("invalid parquet file '{}': {e}", path.display()))?;
-    let schema = builder.schema().clone();
-    let col_indices = resolve_slice_columns(&schema, selector)?;
-    let mask = ProjectionMask::roots(builder.parquet_schema(), col_indices.iter().copied());
-    let reader = builder
-        .with_projection(mask)
-        .with_batch_size(head.clamp(1, 4096))
-        .with_limit(head)
-        .build()
-        .map_err(|e| format!("failed to build parquet slice reader: {e}"))?;
-
-    let mut batches = Vec::new();
-    for b in reader {
-        batches.push(b.map_err(|e| format!("parquet read error: {e}"))?);
-    }
-    format_batch_rows(&batches, head)
+    slice_parquet_reader(file, selector, head, None)
 }
 
 fn is_arrow_file_magic(path: &Path) -> Result<bool, String> {

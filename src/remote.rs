@@ -1,4 +1,6 @@
-use crate::formats::columnar::inspect_parquet_footer_bytes;
+use crate::formats::columnar::{
+    inspect_parquet_footer_bytes, slice_parquet_reader, stats_parquet_reader,
+};
 use crate::formats::gguf::{
     inspect_bytes as inspect_gguf_bytes, load_for_diff_bytes as load_gguf_diff_bytes,
 };
@@ -12,14 +14,23 @@ use crate::formats::safetensors::{
     build_report_from_header, inspect_index_str, parse_header, ParsedHeader, RawTensorMeta,
 };
 use crate::formats::{InspectOptions, NamedTensorData};
-use crate::ir::{human_bytes, ArtifactPayload, DirEntrySummary, InspectReport};
+use crate::ir::{
+    human_bytes, Anomaly, ArtifactPayload, DirEntrySummary, InspectReport, TensorInfo,
+};
 use crate::sigv4::{self, AwsCreds};
-use crate::stats::{decode_values_from_raw_bytes, dtype_byte_size};
+use crate::stats::{
+    decode_values_from_raw_bytes, detect_numeric_anomalies, dtype_byte_size, stats_from_raw_bytes,
+};
+use bytes::Bytes;
 use flate2::read::DeflateDecoder;
+use globset::Glob;
+use parquet::errors::ParquetError;
+use parquet::file::reader::{ChunkReader, Length};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 const DEFAULT_REMOTE_BUDGET_MB: u64 = 24;
@@ -695,8 +706,8 @@ fn attach_remote_meta(report: &mut InspectReport, fetched: u64, total: u64, reqs
     }
     let fmt = report.format.clone();
     report.next_hints.retain(|h| {
-        !h.starts_with("xpeek stats ")
-            && !(fmt.contains("parquet") && h.starts_with("xpeek slice "))
+        let stats_supported = fmt.contains("parquet") || fmt.contains("safetensors");
+        (!h.starts_with("xpeek stats ") || stats_supported)
             && !(fmt.contains("pytorch") && h.starts_with("xpeek slice "))
             && !(fmt.contains("pickle") && h.starts_with("xpeek slice "))
     });
@@ -738,7 +749,347 @@ fn inspect_remote_safetensors(
     opts: &InspectOptions,
 ) -> Result<InspectReport, String> {
     let (parsed, total_size) = fetch_safetensors_header(client, url, 65_536)?;
+    if opts.with_stats && !opts.verify_integrity {
+        return stats_remote_safetensors(client, url, display, total_size, parsed, opts);
+    }
     let mut rep = build_report_from_header(display, total_size, parsed, opts)?;
+    attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+    Ok(rep)
+}
+
+fn stats_remote_safetensors(
+    client: &RemoteClient,
+    url: &str,
+    display: &str,
+    total_size: u64,
+    parsed: ParsedHeader,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
+    let mut total_params = 0u64;
+    let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut matched = Vec::new();
+    for t in parsed.tensors {
+        let numel = t
+            .shape
+            .iter()
+            .copied()
+            .fold(1u64, |acc, d| acc.saturating_mul(d));
+        let nbytes = t.end.saturating_sub(t.start) as u64;
+        total_params = total_params.saturating_add(numel);
+        *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += nbytes;
+        if let Some(m) = &matcher {
+            if !m.is_match(&t.name) {
+                continue;
+            }
+        }
+        matched.push((t, numel, nbytes));
+    }
+
+    let total_matched = matched.len();
+    let show = if opts.limit == 0 {
+        total_matched
+    } else {
+        total_matched.min(opts.limit)
+    };
+    let truncated = total_matched.saturating_sub(show);
+    let selected: Vec<_> = matched.into_iter().take(show).collect();
+
+    // Pre-flight remote byte budget check before fetching tensor data ranges.
+    let mut est_bytes = 0u64;
+    for (t, _, nbytes) in &selected {
+        let want = if opts.max_elements > 0 {
+            dtype_byte_size(&t.dtype)
+                .map(|es| (opts.max_elements as u64).saturating_mul(es as u64))
+                .unwrap_or(*nbytes)
+                .min(*nbytes)
+        } else {
+            *nbytes
+        };
+        est_bytes = est_bytes.saturating_add(want);
+    }
+    let rem = client.remaining_budget()?;
+    if est_bytes > rem {
+        return Err(format!(
+            "remote stats for {} tensor(s) requires {} exceeding remaining {} budget; narrow with --filter <glob>, lower --max-elements, or pass --remote-budget-mb <N>",
+            selected.len(),
+            human_bytes(est_bytes),
+            human_bytes(rem)
+        ));
+    }
+
+    let mut anomalies: Vec<Anomaly> = Vec::new();
+    let mut tensors = Vec::with_capacity(selected.len());
+    for (t, numel, nbytes) in selected {
+        let want = if opts.max_elements > 0 {
+            dtype_byte_size(&t.dtype)
+                .map(|es| (opts.max_elements as u64).saturating_mul(es as u64))
+                .unwrap_or(nbytes)
+                .min(nbytes)
+        } else {
+            nbytes
+        };
+        let stats = if want > 0 {
+            let abs_start = (parsed.data_offset as u64).saturating_add(t.start as u64);
+            let abs_end = abs_start.saturating_add(want - 1);
+            if total_size == 0 || abs_end < total_size {
+                let chunk = client.get_range_exact(url, abs_start, abs_end)?;
+                let st = stats_from_raw_bytes(&chunk.bytes, &t.dtype, false, opts.max_elements);
+                if let Some(ref s) = st {
+                    detect_numeric_anomalies(&t.name, s, &mut anomalies);
+                }
+                st
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        tensors.push(TensorInfo {
+            name: t.name,
+            shape: t.shape,
+            dtype: t.dtype,
+            nbytes,
+            numel,
+            compression: None,
+            stats,
+        });
+    }
+
+    let mut rep = InspectReport {
+        path: display.to_string(),
+        format: "safetensors".to_string(),
+        size_bytes: total_size,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::TensorTree {
+            tensor_count: total_matched,
+            total_params,
+            dtype_counts,
+            dtype_bytes,
+            metadata: parsed.metadata,
+            tensors,
+            truncated,
+        },
+        anomalies,
+        next_hints: vec![format!("xpeek {display} --group")],
+    };
+    attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+    Ok(rep)
+}
+
+struct ParsedRemoteIndex {
+    weight_map: BTreeMap<String, String>,
+    total_size: Option<u64>,
+}
+
+fn parse_safetensors_index_json(
+    client: &RemoteClient,
+    url: &str,
+) -> Result<ParsedRemoteIndex, String> {
+    let raw_bytes = client.get_small_bytes(url, 8 * 1024 * 1024)?;
+    let raw = std::str::from_utf8(&raw_bytes)
+        .map_err(|e| format!("invalid UTF-8 in remote safetensors index: {e}"))?;
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid remote index JSON: {e}"))?;
+    let Some(wm_obj) = val.get("weight_map").and_then(|v| v.as_object()) else {
+        return Err("missing weight_map in remote safetensors index".to_string());
+    };
+    let mut weight_map = BTreeMap::new();
+    for (k, v) in wm_obj {
+        if let Some(shard) = v.as_str() {
+            weight_map.insert(k.clone(), shard.to_string());
+        }
+    }
+    let total_size = val
+        .get("metadata")
+        .and_then(|m| m.get("total_size"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        });
+    Ok(ParsedRemoteIndex {
+        weight_map,
+        total_size,
+    })
+}
+
+fn stats_remote_safetensors_index(
+    client: &RemoteClient,
+    index_url: &str,
+    display: &str,
+    opts: &InspectOptions,
+) -> Result<InspectReport, String> {
+    let ParsedRemoteIndex {
+        weight_map,
+        total_size: index_total_size,
+    } = parse_safetensors_index_json(client, index_url)?;
+    if opts.filter.is_none() && weight_map.len() > 8 {
+        return Err(format!(
+            "remote stats on sharded safetensors ({} tensors) requires --filter <glob> to stay within the remote budget (example: xpeek stats {display} --filter \"*embed*\")",
+            weight_map.len()
+        ));
+    }
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
+    let mut matched: Vec<(String, String)> = weight_map
+        .iter()
+        .filter(|(name, _)| matcher.as_ref().map(|m| m.is_match(name)).unwrap_or(true))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if matched.is_empty() {
+        return Err(format!(
+            "no tensors matched filter {:?} in '{display}'",
+            opts.filter
+        ));
+    }
+    let total_matched = matched.len();
+    let show = if opts.limit == 0 {
+        total_matched
+    } else {
+        total_matched.min(opts.limit)
+    };
+    let truncated = total_matched.saturating_sub(show);
+    matched.truncate(show);
+
+    let mut by_shard: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (tname, shard) in &matched {
+        by_shard
+            .entry(shard.clone())
+            .or_default()
+            .push(tname.clone());
+    }
+
+    let mut shard_headers: BTreeMap<String, (ParsedHeader, u64)> = BTreeMap::new();
+    let mut est_bytes = 0u64;
+    for (shard, names) in &by_shard {
+        let shard_url = sibling_url(index_url, shard);
+        let (parsed, sz) = fetch_safetensors_header(client, &shard_url, 16_384)?;
+        for name in names {
+            if let Some(t) = parsed.tensors.iter().find(|t| &t.name == name) {
+                let nbytes = t.end.saturating_sub(t.start) as u64;
+                let want = if opts.max_elements > 0 {
+                    dtype_byte_size(&t.dtype)
+                        .map(|es| (opts.max_elements as u64).saturating_mul(es as u64))
+                        .unwrap_or(nbytes)
+                        .min(nbytes)
+                } else {
+                    nbytes
+                };
+                est_bytes = est_bytes.saturating_add(want);
+            }
+        }
+        shard_headers.insert(shard.clone(), (parsed, sz));
+    }
+
+    let rem = client.remaining_budget()?;
+    if est_bytes > rem {
+        return Err(format!(
+            "remote stats for {} matched sharded tensor(s) requires {} exceeding remaining {} budget; narrow --filter, lower --max-elements, or pass --remote-budget-mb <N>",
+            matched.len(),
+            human_bytes(est_bytes),
+            human_bytes(rem)
+        ));
+    }
+
+    let mut total_params = 0u64;
+    let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut anomalies: Vec<Anomaly> = Vec::new();
+    let mut tensors = Vec::with_capacity(matched.len());
+
+    for (tname, shard) in matched {
+        let Some((parsed, shard_size)) = shard_headers.get(&shard) else {
+            continue;
+        };
+        let Some(t) = parsed.tensors.iter().find(|x| x.name == tname) else {
+            continue;
+        };
+        let numel = t
+            .shape
+            .iter()
+            .copied()
+            .fold(1u64, |acc, d| acc.saturating_mul(d));
+        let nbytes = t.end.saturating_sub(t.start) as u64;
+        total_params = total_params.saturating_add(numel);
+        *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += nbytes;
+
+        let want = if opts.max_elements > 0 {
+            dtype_byte_size(&t.dtype)
+                .map(|es| (opts.max_elements as u64).saturating_mul(es as u64))
+                .unwrap_or(nbytes)
+                .min(nbytes)
+        } else {
+            nbytes
+        };
+        let stats = if want > 0 {
+            let shard_url = sibling_url(index_url, &shard);
+            let abs_start = (parsed.data_offset as u64).saturating_add(t.start as u64);
+            let abs_end = abs_start.saturating_add(want - 1);
+            if *shard_size == 0 || abs_end < *shard_size {
+                let chunk = client.get_range_exact(&shard_url, abs_start, abs_end)?;
+                let st = stats_from_raw_bytes(&chunk.bytes, &t.dtype, false, opts.max_elements);
+                if let Some(ref s) = st {
+                    detect_numeric_anomalies(&t.name, s, &mut anomalies);
+                }
+                st
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        tensors.push(TensorInfo {
+            name: t.name.clone(),
+            shape: t.shape.clone(),
+            dtype: t.dtype.clone(),
+            nbytes,
+            numel,
+            compression: None,
+            stats,
+        });
+    }
+
+    let total_size =
+        index_total_size.unwrap_or_else(|| shard_headers.values().map(|(_, s)| *s).sum());
+    let mut metadata = BTreeMap::new();
+    metadata.insert("shards_touched".to_string(), by_shard.len().to_string());
+    let mut rep = InspectReport {
+        path: display.to_string(),
+        format: format!("safetensors ({} shards touched)", by_shard.len()),
+        size_bytes: total_size,
+        elapsed_ms: 0.0,
+        security: None,
+        payload: ArtifactPayload::TensorTree {
+            tensor_count: total_matched,
+            total_params,
+            dtype_counts,
+            dtype_bytes,
+            metadata,
+            tensors,
+            truncated,
+        },
+        anomalies,
+        next_hints: vec![format!("xpeek {display} --group")],
+    };
     attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
     Ok(rep)
 }
@@ -757,6 +1108,9 @@ fn inspect_remote_safetensors_index(
     display: &str,
     opts: &InspectOptions,
 ) -> Result<InspectReport, String> {
+    if opts.with_stats && !opts.verify_integrity {
+        return stats_remote_safetensors_index(client, url, display, opts);
+    }
     let raw_bytes = client.get_small_bytes(url, 8 * 1024 * 1024)?;
     let raw = std::str::from_utf8(&raw_bytes)
         .map_err(|e| format!("invalid UTF-8 in remote safetensors index: {e}"))?;
@@ -864,6 +1218,7 @@ fn slice_remote_safetensors(
     display: &str,
     selector: Option<&str>,
     head: usize,
+    display_total_override: Option<u64>,
 ) -> Result<String, String> {
     let (parsed, total_size) = fetch_safetensors_header(client, url, 65_536)?;
     let target = match selector {
@@ -904,6 +1259,7 @@ fn slice_remote_safetensors(
     let vals = decode_values_from_raw_bytes(&chunk.bytes, &target.dtype, false, head)
         .ok_or_else(|| format!("unsupported dtype '{}' for slicing", target.dtype))?;
     let formatted: Vec<String> = vals.iter().map(|v| format!("{v:.6}")).collect();
+    let shown_total = display_total_override.unwrap_or(total_size);
     Ok(format!(
         "{} ({}, {:?}) first {} values ({} fetched / {}):\n[{}]",
         target.name,
@@ -911,9 +1267,44 @@ fn slice_remote_safetensors(
         target.shape,
         vals.len(),
         human_bytes(client.fetched()),
-        human_bytes(total_size),
+        human_bytes(shown_total),
         formatted.join(", ")
     ))
+}
+
+fn slice_remote_safetensors_index(
+    client: &RemoteClient,
+    index_url: &str,
+    display: &str,
+    selector: Option<&str>,
+    head: usize,
+) -> Result<String, String> {
+    let ParsedRemoteIndex {
+        weight_map,
+        total_size: total_model_size,
+    } = parse_safetensors_index_json(client, index_url)?;
+    let (tensor_name, shard_name) = match selector {
+        Some(sel) => {
+            let shard = weight_map
+                .get(sel)
+                .ok_or_else(|| format!("tensor '{sel}' not found in '{display}' weight_map"))?;
+            (sel.to_string(), shard.clone())
+        }
+        None => weight_map
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .ok_or_else(|| format!("weight_map is empty in '{display}'"))?,
+    };
+    let shard_url = sibling_url(index_url, &shard_name);
+    slice_remote_safetensors(
+        client,
+        &shard_url,
+        display,
+        Some(&tensor_name),
+        head,
+        total_model_size,
+    )
 }
 
 // --- GGUF Remote Peek ---
@@ -970,14 +1361,170 @@ fn inspect_remote_gguf(
     Ok(rep)
 }
 
-// --- Parquet Remote Footer Peek ---
+// --- Parquet Remote Footer Peek, ChunkReader Slice & Projected Stats ---
+
+struct RemoteChunkReader {
+    client: Arc<RemoteClient>,
+    url: String,
+    total_size: u64,
+    tail_start: u64,
+    tail_bytes: Arc<Vec<u8>>,
+}
+
+impl RemoteChunkReader {
+    fn open(client: Arc<RemoteClient>, url: String) -> Result<Self, String> {
+        let tail = client.get_suffix(&url, 65_536)?;
+        let total_size = tail.total_size.unwrap_or(tail.bytes.len() as u64);
+        if tail.bytes.len() < 12 {
+            return Err("remote parquet file smaller than 12-byte PAR1 header/footer".to_string());
+        }
+        let n = tail.bytes.len();
+        if &tail.bytes[n - 4..] != b"PAR1" {
+            return Err("invalid remote parquet file: missing trailing PAR1 magic".to_string());
+        }
+        let footer_len = u32::from_le_bytes(tail.bytes[n - 8..n - 4].try_into().unwrap()) as u64;
+        if footer_len == 0 || footer_len > MAX_SINGLE_HEADER_BYTES {
+            return Err(format!(
+                "invalid remote parquet footer length ({})",
+                human_bytes(footer_len)
+            ));
+        }
+        let needed = footer_len + 8;
+        let (tail_start, tail_bytes) = if (n as u64) >= needed {
+            (tail.start, tail.bytes)
+        } else {
+            if total_size < needed {
+                return Err("remote parquet footer length exceeds file size".to_string());
+            }
+            let start = total_size - needed;
+            let extra_end = tail.start.saturating_sub(1);
+            let mut full_tail = client.get_range_exact(&url, start, extra_end)?.bytes;
+            full_tail.extend_from_slice(&tail.bytes);
+            (start, full_tail)
+        };
+        Ok(Self {
+            client,
+            url,
+            total_size,
+            tail_start,
+            tail_bytes: Arc::new(tail_bytes),
+        })
+    }
+}
+
+impl Length for RemoteChunkReader {
+    fn len(&self) -> u64 {
+        self.total_size
+    }
+}
+
+struct RemoteChunkStream {
+    client: Arc<RemoteClient>,
+    url: String,
+    total_size: u64,
+    tail_start: u64,
+    tail_bytes: Arc<Vec<u8>>,
+    pos: u64,
+    buf: Vec<u8>,
+    buf_pos: usize,
+}
+
+impl Read for RemoteChunkStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || self.pos >= self.total_size {
+            return Ok(0);
+        }
+        // Serve directly from pre-fetched footer tail when in range.
+        let tail_end = self.tail_start.saturating_add(self.tail_bytes.len() as u64);
+        if self.pos >= self.tail_start && self.pos < tail_end {
+            let rel = (self.pos - self.tail_start) as usize;
+            let avail = &self.tail_bytes[rel..];
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if self.buf_pos >= self.buf.len() {
+            let remaining = self.total_size - self.pos;
+            let fetch_len = (out.len() as u64).max(16_384).min(remaining);
+            let end = self.pos + fetch_len - 1;
+            let chunk = self
+                .client
+                .get_range_exact(&self.url, self.pos, end)
+                .map_err(io::Error::other)?;
+            self.buf = chunk.bytes;
+            self.buf_pos = 0;
+            if self.buf.is_empty() {
+                return Ok(0);
+            }
+        }
+        let avail = &self.buf[self.buf_pos..];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.buf_pos += n;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl ChunkReader for RemoteChunkReader {
+    type T = RemoteChunkStream;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(RemoteChunkStream {
+            client: Arc::clone(&self.client),
+            url: self.url.clone(),
+            total_size: self.total_size,
+            tail_start: self.tail_start,
+            tail_bytes: Arc::clone(&self.tail_bytes),
+            pos: start.min(self.total_size),
+            buf: Vec::new(),
+            buf_pos: 0,
+        })
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
+        let end = start
+            .checked_add(length as u64)
+            .ok_or_else(|| ParquetError::General("parquet range overflow".to_string()))?;
+        if end > self.total_size {
+            return Err(ParquetError::EOF(format!(
+                "requested remote parquet range [{start}..{end}] exceeds {}",
+                self.total_size
+            )));
+        }
+        let tail_end = self.tail_start.saturating_add(self.tail_bytes.len() as u64);
+        if start >= self.tail_start && end <= tail_end {
+            let rel_s = (start - self.tail_start) as usize;
+            let rel_e = (end - self.tail_start) as usize;
+            return Ok(Bytes::copy_from_slice(&self.tail_bytes[rel_s..rel_e]));
+        }
+        let chunk = self
+            .client
+            .get_range_exact(&self.url, start, end - 1)
+            .map_err(ParquetError::General)?;
+        Ok(Bytes::from(chunk.bytes))
+    }
+}
 
 fn inspect_remote_parquet(
-    client: &RemoteClient,
+    client: &Arc<RemoteClient>,
     url: &str,
     display: &str,
     opts: &InspectOptions,
 ) -> Result<InspectReport, String> {
+    if opts.with_stats || opts.verify_integrity {
+        let reader = RemoteChunkReader::open(Arc::clone(client), url.to_string())?;
+        let total_size = reader.total_size;
+        let rem_budget = client.remaining_budget()?;
+        let mut rep = stats_parquet_reader(reader, display, total_size, opts, Some(rem_budget))?;
+        attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
+        return Ok(rep);
+    }
+
     let tail = client.get_suffix(url, 65_536)?;
     let total_size = tail.total_size.unwrap_or(tail.bytes.len() as u64);
     if tail.bytes.len() < 12 {
@@ -1009,6 +1556,17 @@ fn inspect_remote_parquet(
     let mut rep = inspect_parquet_footer_bytes(&footer_buf, display, total_size, opts)?;
     attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
     Ok(rep)
+}
+
+fn slice_remote_parquet(
+    client: &Arc<RemoteClient>,
+    url: &str,
+    selector: Option<&str>,
+    head: usize,
+) -> Result<String, String> {
+    let reader = RemoteChunkReader::open(Arc::clone(client), url.to_string())?;
+    let rem_budget = client.remaining_budget()?;
+    slice_parquet_reader(reader, selector, head, Some(rem_budget))
 }
 
 // --- NumPy Remote Peek & Slice ---
@@ -1571,7 +2129,7 @@ fn kind_label(k: RemoteKind) -> &'static str {
 }
 
 fn inspect_hf_repo(
-    client: &RemoteClient,
+    client: &Arc<RemoteClient>,
     repo_id: &str,
     revision: &str,
     is_dataset: bool,
@@ -1714,12 +2272,6 @@ pub fn inspect_remote(target: &str, opts: &InspectOptions) -> Result<InspectRepo
             "offline mode enabled; refusing remote target '{target}'"
         ));
     }
-    if opts.with_stats && !opts.verify_integrity {
-        return Err(
-            "remote stats requires full weight/column downloads; use `xpeek <url>` for metadata, `xpeek check <url>` for remote security/integrity checks, or `xpeek slice <url> <tensor>` for bounded slices"
-                .to_string(),
-        );
-    }
 
     let start = Instant::now();
     let resolved = parse_target(target)?;
@@ -1727,7 +2279,7 @@ pub fn inspect_remote(target: &str, opts: &InspectOptions) -> Result<InspectRepo
         ResolvedTarget::File { auth, .. } => auth.clone(),
         ResolvedTarget::HfRepo { .. } => RemoteAuth::BearerHf,
     };
-    let client = RemoteClient::new(opts.remote_budget_mb, auth);
+    let client = Arc::new(RemoteClient::new(opts.remote_budget_mb, auth));
 
     let mut report = match resolved {
         ResolvedTarget::HfRepo {
@@ -1754,11 +2306,43 @@ pub fn inspect_remote(target: &str, opts: &InspectOptions) -> Result<InspectRepo
             Some(RemoteKind::SafetensorsIndex) => {
                 inspect_remote_safetensors_index(&client, &url, &display, opts)?
             }
-            Some(RemoteKind::Gguf) => inspect_remote_gguf(&client, &url, &display, opts)?,
-            Some(RemoteKind::PyTorch) => inspect_remote_pytorch(&client, &url, &display, opts)?,
+            Some(RemoteKind::Gguf) => {
+                if opts.with_stats && !opts.verify_integrity {
+                    return Err(
+                        "remote stats on GGUF requires local download or bounded slice (`xpeek slice <url> <tensor>`)"
+                            .to_string(),
+                    );
+                }
+                inspect_remote_gguf(&client, &url, &display, opts)?
+            }
+            Some(RemoteKind::PyTorch) => {
+                if opts.with_stats && !opts.verify_integrity {
+                    return Err(
+                        "remote stats on PyTorch checkpoints is not supported; use `xpeek check <url>` for remote pickle security scanning"
+                            .to_string(),
+                    );
+                }
+                inspect_remote_pytorch(&client, &url, &display, opts)?
+            }
             Some(RemoteKind::Parquet) => inspect_remote_parquet(&client, &url, &display, opts)?,
-            Some(RemoteKind::Npy) => inspect_remote_npy(&client, &url, &display, opts)?,
-            Some(RemoteKind::Onnx) => inspect_remote_onnx(&client, &url, &display, opts)?,
+            Some(RemoteKind::Npy) => {
+                if opts.with_stats && !opts.verify_integrity {
+                    return Err(
+                        "remote stats on .npy is not supported; use `xpeek slice <url> --head 16` or inspect locally"
+                            .to_string(),
+                    );
+                }
+                inspect_remote_npy(&client, &url, &display, opts)?
+            }
+            Some(RemoteKind::Onnx) => {
+                if opts.with_stats && !opts.verify_integrity {
+                    return Err(
+                        "remote stats on ONNX is not supported; use `xpeek <url>` for metadata or inspect locally"
+                            .to_string(),
+                    );
+                }
+                inspect_remote_onnx(&client, &url, &display, opts)?
+            }
             None => {
                 return Err(format!(
                     "unsupported remote file extension for '{display}' (supported for remote range peek: .safetensors, .safetensors.index.json, .gguf, .onnx, .pt, .pth, .ckpt, .bin, .pkl, .parquet, .npy)"
@@ -1797,14 +2381,25 @@ pub fn slice_remote_with_budget(
         ResolvedTarget::File { auth, .. } => auth.clone(),
         ResolvedTarget::HfRepo { .. } => RemoteAuth::BearerHf,
     };
-    let client = RemoteClient::new(remote_budget_mb, auth);
+    let client = Arc::new(RemoteClient::new(remote_budget_mb, auth));
     match resolved {
         ResolvedTarget::File {
             url,
             display,
             kind: Some(RemoteKind::Safetensors),
             ..
-        } => slice_remote_safetensors(&client, &url, &display, selector, head),
+        } => slice_remote_safetensors(&client, &url, &display, selector, head, None),
+        ResolvedTarget::File {
+            url,
+            display,
+            kind: Some(RemoteKind::SafetensorsIndex),
+            ..
+        } => slice_remote_safetensors_index(&client, &url, &display, selector, head),
+        ResolvedTarget::File {
+            url,
+            kind: Some(RemoteKind::Parquet),
+            ..
+        } => slice_remote_parquet(&client, &url, selector, head),
         ResolvedTarget::File {
             url,
             display,
@@ -1812,11 +2407,46 @@ pub fn slice_remote_with_budget(
             ..
         } => slice_remote_npy(&client, &url, &display, head),
         ResolvedTarget::File { display, .. } => Err(format!(
-            "remote slice is supported for .safetensors and .npy files (got '{display}')"
+            "remote slice is supported for .safetensors, .safetensors.index.json, .parquet, and .npy files (got '{display}')"
         )),
-        ResolvedTarget::HfRepo { display, .. } => Err(format!(
-            "specify a concrete file to slice (e.g. {display}/model.safetensors)"
-        )),
+        ResolvedTarget::HfRepo {
+            repo_id,
+            revision,
+            is_dataset,
+            subpath,
+            display,
+        } => {
+            let files = list_hf_tree(&client, &repo_id, &revision, is_dataset, subpath.as_deref())?;
+            let endpoint = hf_endpoint();
+            if let Some(idx) = files
+                .iter()
+                .find(|f| f.kind == RemoteKind::SafetensorsIndex)
+            {
+                let url = hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &idx.path);
+                return slice_remote_safetensors_index(&client, &url, &display, selector, head);
+            }
+            let st_files: Vec<_> = files
+                .iter()
+                .filter(|f| f.kind == RemoteKind::Safetensors)
+                .collect();
+            if st_files.len() == 1 {
+                let url =
+                    hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &st_files[0].path);
+                return slice_remote_safetensors(&client, &url, &display, selector, head, None);
+            }
+            let pq_files: Vec<_> = files
+                .iter()
+                .filter(|f| f.kind == RemoteKind::Parquet)
+                .collect();
+            if pq_files.len() == 1 {
+                let url =
+                    hf_resolve_url(&endpoint, is_dataset, &repo_id, &revision, &pq_files[0].path);
+                return slice_remote_parquet(&client, &url, selector, head);
+            }
+            Err(format!(
+                "specify a concrete file to slice in '{display}' (e.g. {display}/model.safetensors)"
+            ))
+        }
     }
 }
 

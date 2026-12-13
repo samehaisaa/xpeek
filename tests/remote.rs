@@ -1094,3 +1094,205 @@ fn remote_s3_gs_and_onnx_range_peek() {
     restore_env("GCS_ENDPOINT", prev_gcs_ep);
     restore_env("GOOGLE_OAUTH_ACCESS_TOKEN", prev_gcs_tok);
 }
+
+fn build_multi_rg_wide_parquet_bytes() -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("score", DataType::Float64, true),
+        Field::new("heavy_text", DataType::Utf8, false),
+    ]));
+    let n = 20_000usize;
+    let ids: Vec<i64> = (0..n as i64).collect();
+    let scores: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            if i % 50 == 0 {
+                None
+            } else {
+                Some((i % 100) as f64 * 0.5)
+            }
+        })
+        .collect();
+    // High-entropy unique strings so heavy_text takes most of the file bytes across row groups.
+    let texts: Vec<String> = (0..n)
+        .map(|i| {
+            let h = (i as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            format!(
+                "doc_{i:06}_{h:016x}_{:016x}_{:016x}",
+                h.rotate_left(17),
+                h.rotate_right(11)
+            )
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Float64Array::from(scores)),
+            Arc::new(StringArray::from(texts)),
+        ],
+    )
+    .unwrap();
+
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_max_row_group_size(2_000)
+        .build();
+    {
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    buf
+}
+
+#[test]
+fn remote_parquet_slice_and_projected_stats() {
+    let pq_bytes = build_multi_rg_wide_parquet_bytes();
+    assert!(
+        pq_bytes.len() > 250_000,
+        "expected wide parquet >250 KB, got {}",
+        pq_bytes.len()
+    );
+
+    let dir = tempdir().unwrap();
+    let local_pq = dir.path().join("wide.parquet");
+    std::fs::write(&local_pq, &pq_bytes).unwrap();
+
+    let mut routes = HashMap::new();
+    routes.insert("/wide.parquet".into(), pq_bytes.clone());
+    let srv = MockHttpServer::start(routes, HashSet::new());
+    let url = srv.url("/wide.parquet");
+
+    // 1. Remote Parquet slice matches local slice exactly and fetches < half the file
+    let local_slice =
+        slice_tensor_or_table_with_opts(&local_pq, Some("id,score"), 5, false).unwrap();
+    let remote_slice =
+        slice_tensor_or_table_with_opts(Path::new(&url), Some("id,score"), 5, false).unwrap();
+    assert_eq!(remote_slice, local_slice);
+    assert!(
+        srv.bytes_served() < (pq_bytes.len() as u64) / 2,
+        "expected remote parquet slice < half file ({} vs {})",
+        srv.bytes_served(),
+        pq_bytes.len()
+    );
+
+    // 2. Remote projected Parquet stats matches local stats and fetches < half the file
+    srv.reset_counters();
+    let stats_opts = InspectOptions {
+        with_stats: true,
+        filter: Some("score".to_string()),
+        max_elements: 2_000,
+        ..Default::default()
+    };
+    let local_rep = inspect_path(&local_pq, &stats_opts).unwrap();
+    let remote_rep = inspect_path(Path::new(&url), &stats_opts).unwrap();
+    assert!(
+        srv.bytes_served() < (pq_bytes.len() as u64) / 2,
+        "expected remote parquet projected stats < half file ({} vs {})",
+        srv.bytes_served(),
+        pq_bytes.len()
+    );
+    match (&local_rep.payload, &remote_rep.payload) {
+        (
+            ArtifactPayload::Table { columns: lcols, .. },
+            ArtifactPayload::Table {
+                columns: rcols,
+                metadata,
+                ..
+            },
+        ) => {
+            assert_eq!(rcols.len(), 1);
+            assert_eq!(rcols[0].name, "score");
+            assert_eq!(rcols[0].null_count, lcols[0].null_count);
+            assert_eq!(
+                rcols[0].stats.as_ref().unwrap().max,
+                lcols[0].stats.as_ref().unwrap().max
+            );
+            assert_eq!(
+                rcols[0].stats.as_ref().unwrap().min,
+                lcols[0].stats.as_ref().unwrap().min
+            );
+            assert!(metadata.contains_key("remote_fetched"));
+        }
+        _ => panic!("expected Table payloads"),
+    }
+}
+
+#[test]
+fn remote_sharded_safetensors_single_tensor_slice_and_stats() {
+    let vals_s1 = vec![1.0f32; 262_144]; // 1 MB
+    let mut vals_s2 = vec![2.0f32; 262_144]; // 1 MB
+    vals_s2[0] = 42.5;
+    vals_s2[1] = -7.25;
+    vals_s2[2] = 3.5;
+    vals_s2[3] = 9.0;
+
+    let shard1 = build_safetensors_bytes(&[("model.layer0.weight", vec![512, 512], vals_s1)]);
+    let shard2 = build_safetensors_bytes(&[("model.layer1.weight", vec![512, 512], vals_s2)]);
+    let index_json = serde_json::json!({
+        "metadata": {"total_size": (shard1.len() + shard2.len()) as u64},
+        "weight_map": {
+            "model.layer0.weight": "model-00001-of-00002.safetensors",
+            "model.layer1.weight": "model-00002-of-00002.safetensors"
+        }
+    })
+    .to_string()
+    .into_bytes();
+
+    let mut routes = HashMap::new();
+    routes.insert("/model-00001-of-00002.safetensors".into(), shard1);
+    routes.insert("/model-00002-of-00002.safetensors".into(), shard2);
+    routes.insert("/model.safetensors.index.json".into(), index_json);
+    let srv = MockHttpServer::start(routes, HashSet::new());
+
+    let idx_url = srv.url("/model.safetensors.index.json");
+
+    // 1. Slice single tensor in shard 2: must NEVER fetch shard 1!
+    let sliced =
+        slice_tensor_or_table_with_opts(Path::new(&idx_url), Some("model.layer1.weight"), 4, false)
+            .unwrap();
+    assert!(sliced.contains("42.500000"), "got: {sliced}");
+    assert!(sliced.contains("-7.250000"), "got: {sliced}");
+    assert!(sliced.contains("3.500000"), "got: {sliced}");
+    assert!(sliced.contains("9.000000"), "got: {sliced}");
+    let paths_hit: Vec<String> = srv.recorded_headers().into_iter().map(|(p, _)| p).collect();
+    assert!(
+        !paths_hit.iter().any(|p| p.contains("00001")),
+        "shard 1 should not have been fetched: {paths_hit:?}"
+    );
+    assert!(srv.bytes_served() < 128 * 1024);
+
+    // 2. Remote sharded stats with --filter touches ONLY shard 2
+    srv.reset_counters();
+    let rep = inspect_path(
+        Path::new(&idx_url),
+        &InspectOptions {
+            with_stats: true,
+            filter: Some("*layer1*".to_string()),
+            max_elements: 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let paths_hit2: Vec<String> = srv.recorded_headers().into_iter().map(|(p, _)| p).collect();
+    assert!(
+        !paths_hit2.iter().any(|p| p.contains("00001")),
+        "shard 1 should not have been fetched for layer1 stats: {paths_hit2:?}"
+    );
+    if let ArtifactPayload::TensorTree {
+        tensors, metadata, ..
+    } = &rep.payload
+    {
+        assert_eq!(tensors.len(), 1);
+        let st = tensors[0].stats.as_ref().unwrap();
+        assert_eq!(st.max, Some(42.5));
+        assert_eq!(st.min, Some(-7.25));
+        assert!(metadata.contains_key("remote_fetched"));
+    } else {
+        panic!("expected TensorTree");
+    }
+}
