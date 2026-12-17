@@ -160,3 +160,158 @@ jobs:
           name: sdist
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-crates:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-binaries]
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/xpeek
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Authenticate with crates.io (OIDC)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish crate
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  publish-mcp:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.35
+      MCP_PUBLISHER_SHA256: df99bce9318f8d3361b866c6eef51342fa9cfb88f6e31ee2e9c21e424dbaf704
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for PyPI release index
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          for i in $(seq 1 12); do
+            if curl -fsS "https://pypi.org/pypi/xpeek/${VERSION}/json" >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "PyPI package xpeek ${VERSION} not visible after 60s" >&2
+          exit 1
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          ARCHIVE="mcp-publisher_linux_amd64.tar.gz"
+          URL="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${ARCHIVE}"
+          curl -fsSL "$URL" -o "$ARCHIVE"
+          echo "${MCP_PUBLISHER_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          tar -xzf "$ARCHIVE" mcp-publisher
+          rm -f "$ARCHIVE"
+      - name: Publish to Official MCP Registry
+        run: |
+          set -euo pipefail
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
+
+  publish-homebrew:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check Homebrew tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not configured" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: release-assets
+          merge-multiple: true
+      - uses: actions/checkout@v4
+        with:
+          repository: samehaisaa/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+      - name: Update Formula/xpeek.rb
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          SHA_MAC_ARM="$(awk '{print $1}' release-assets/xpeek-aarch64-apple-darwin.tgz.sha256)"
+          SHA_MAC_X64="$(awk '{print $1}' release-assets/xpeek-x86_64-apple-darwin.tgz.sha256)"
+          SHA_LIN_ARM="$(awk '{print $1}' release-assets/xpeek-aarch64-unknown-linux-gnu.tgz.sha256)"
+          SHA_LIN_X64="$(awk '{print $1}' release-assets/xpeek-x86_64-unknown-linux-gnu.tgz.sha256)"
+          for h in "$SHA_MAC_ARM" "$SHA_MAC_X64" "$SHA_LIN_ARM" "$SHA_LIN_X64"; do
+            if [ "${#h}" -ne 64 ]; then
+              echo "invalid sha256 hash: '$h'" >&2
+              exit 1
+            fi
+          done
+          cat > homebrew-tap/Formula/xpeek.rb <<EOF
+          class Xpeek < Formula
+            desc "Inspect, check, slice and diff ML checkpoints and datasets without Python"
+            homepage "https://github.com/samehaisaa/xpeek"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/samehaisaa/xpeek/releases/download/${TAG}/xpeek-aarch64-apple-darwin.tgz"
+                sha256 "${SHA_MAC_ARM}"
+              else
+                url "https://github.com/samehaisaa/xpeek/releases/download/${TAG}/xpeek-x86_64-apple-darwin.tgz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/samehaisaa/xpeek/releases/download/${TAG}/xpeek-aarch64-unknown-linux-gnu.tgz"
+                sha256 "${SHA_LIN_ARM}"
+              else
+                url "https://github.com/samehaisaa/xpeek/releases/download/${TAG}/xpeek-x86_64-unknown-linux-gnu.tgz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "xpeek"
+            end
+
+            test do
+              assert_match "xpeek #{version}", shell_output("#{bin}/xpeek --version")
+            end
+          end
+          EOF
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c homebrew-tap/Formula/xpeek.rb
+          fi
+      - name: Commit and push Formula/xpeek.rb
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          cd homebrew-tap
+          if git diff --quiet Formula/xpeek.rb; then
+            echo "Formula/xpeek.rb already up to date"
+            exit 0
+          fi
+          git config user.name "samehaisaa"
+          git config user.email "39239860+samehaisaa@users.noreply.github.com"
+          git add Formula/xpeek.rb
+          git commit -m "Update xpeek formula to ${VERSION}"
+          git push origin main
