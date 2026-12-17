@@ -130,6 +130,48 @@ fn local_gguf_meta(path: &Path) -> Option<GgufArchMeta> {
     read_gguf_arch_meta(&actual)
 }
 
+fn local_hf_template_meta(path: &Path) -> Option<GgufArchMeta> {
+    let resolved = resolve_diff_target_path(path).ok()?;
+    let info = crate::model_meta::load_sibling_chat_template(&resolved)?;
+    let meta = GgufArchMeta {
+        arch: None,
+        head_count: None,
+        head_count_kv: None,
+        chat_template_sha256: info
+            .raw_template
+            .as_deref()
+            .map(crate::model_meta::hash_chat_template),
+        bos_token_id: info.bos_token_id,
+        eos_token_id: info.eos_token_id,
+    };
+    if meta.chat_template_sha256.is_some()
+        || meta.bos_token_id.is_some()
+        || meta.eos_token_id.is_some()
+    {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+fn token_id_matches(a: Option<&str>, b: Option<&str>, strict_both_present: bool) -> bool {
+    match (a, b) {
+        (Some(sa), Some(sb)) => {
+            if sa == sb {
+                true
+            } else if sa.contains(',') && !sb.contains(',') {
+                sa.split(',').any(|x| x == sb)
+            } else if sb.contains(',') && !sa.contains(',') {
+                sb.split(',').any(|x| x == sa)
+            } else {
+                false
+            }
+        }
+        (None, None) => true,
+        _ => !strict_both_present,
+    }
+}
+
 fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<DiffReport, String> {
     let mut notes = Vec::new();
     let raw_a = path_a.to_string_lossy();
@@ -173,7 +215,7 @@ fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Diff
                 let m = if pre_gguf_a {
                     local_gguf_meta(path_a)
                 } else {
-                    None
+                    local_hf_template_meta(path_a)
                 };
                 let (f, t) = load_named_tensors_filtered(path_a, local_load_max, filter_ref)?;
                 Ok((f, t, m, None))
@@ -188,7 +230,7 @@ fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Diff
                 let m = if pre_gguf_b {
                     local_gguf_meta(path_b)
                 } else {
-                    None
+                    local_hf_template_meta(path_b)
                 };
                 let (f, t) = load_named_tensors_filtered(path_b, local_load_max, filter_ref)?;
                 Ok((f, t, m, None))
@@ -212,8 +254,9 @@ fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Diff
 
     let is_gguf_a = is_gguf_format(&fmt_a);
     let is_gguf_b = is_gguf_format(&fmt_b);
-    if is_gguf_a && is_gguf_b {
-        if let (Some(ma), Some(mb)) = (&meta_a, &meta_b) {
+    let both_gguf = is_gguf_a && is_gguf_b;
+    if let (Some(ma), Some(mb)) = (&meta_a, &meta_b) {
+        if ma.chat_template_sha256.is_some() || mb.chat_template_sha256.is_some() {
             if ma.chat_template_sha256 != mb.chat_template_sha256 {
                 notes.push(format!(
                     "chat_template changed: {} -> {}",
@@ -229,15 +272,28 @@ fn diff_tensors(path_a: &Path, path_b: &Path, opts: &DiffOptions) -> Result<Diff
             } else if let Some(h) = &ma.chat_template_sha256 {
                 notes.push(format!("chat_template identical (sha256:{h})"));
             }
-            if ma.bos_token_id != mb.bos_token_id || ma.eos_token_id != mb.eos_token_id {
-                notes.push(format!(
-                    "special token IDs changed: bos={}/eos={} -> bos={}/eos={}",
-                    ma.bos_token_id.as_deref().unwrap_or("-"),
-                    ma.eos_token_id.as_deref().unwrap_or("-"),
-                    mb.bos_token_id.as_deref().unwrap_or("-"),
-                    mb.eos_token_id.as_deref().unwrap_or("-"),
-                ));
-            }
+        }
+        let has_tok_a = ma.bos_token_id.is_some() || ma.eos_token_id.is_some();
+        let has_tok_b = mb.bos_token_id.is_some() || mb.eos_token_id.is_some();
+        if has_tok_a
+            && has_tok_b
+            && (!token_id_matches(
+                ma.bos_token_id.as_deref(),
+                mb.bos_token_id.as_deref(),
+                both_gguf,
+            ) || !token_id_matches(
+                ma.eos_token_id.as_deref(),
+                mb.eos_token_id.as_deref(),
+                both_gguf,
+            ))
+        {
+            notes.push(format!(
+                "special token IDs changed: bos={}/eos={} -> bos={}/eos={}",
+                ma.bos_token_id.as_deref().unwrap_or("-"),
+                ma.eos_token_id.as_deref().unwrap_or("-"),
+                mb.bos_token_id.as_deref().unwrap_or("-"),
+                mb.eos_token_id.as_deref().unwrap_or("-"),
+            ));
         }
     }
     let cross_gguf = is_gguf_a ^ is_gguf_b;

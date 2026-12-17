@@ -54,7 +54,7 @@ xpeek s3://my-bucket/models/net.onnx
 xpeek gs://my-bucket/train.parquet
 ```
 
-When `config.json` or GGUF metadata is present, `xpeek` reports the architecture, attention type (GQA, MQA, MHA or DeepSeek MLA), effective bits per weight, MoE active parameters and CPU offload split, FP16 and Q8_0 KV cache VRAM tiers, chat template hash and GPU fit.
+When `config.json` or GGUF metadata is present, `xpeek` reports the architecture, attention type (GQA, MQA, MHA, sliding window, hybrid linear or DeepSeek MLA), effective bits per weight, MoE active parameters and CPU offload split, FP16 and Q8_0 KV cache VRAM tiers, chat template hash and GPU fit.
 
 Local paths don't touch the network and `--offline` blocks all remote URLs. Set `HF_TOKEN` for private Hugging Face repos, standard AWS variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT_URL`) for S3, R2 or MinIO and `GOOGLE_OAUTH_ACCESS_TOKEN` for private GCS buckets. `--remote-budget-mb` caps total remote bytes fetched (default 24 MB).
 
@@ -79,7 +79,7 @@ xpeek check poisoned.pt
 xpeek check ./checkpoints/ -r
 ```
 
-`xpeek diff` reports `MaxAbs`, `MaxRel`, `CosSim`, `SNR(dB)` and `NormRat`, sorted worst-first by default (`--sort drift|abs|cos|snr|name`), and flags chat template or special-token changes across GGUF revisions.
+`xpeek diff` reports `MaxAbs`, `MaxRel`, `CosSim`, `SNR(dB)` and `NormRat`, sorted worst-first by default (`--sort drift|abs|cos|snr|name`), and flags chat template or special-token changes across HF and GGUF checkpoints.
 
 `xpeek check` exits `0` when clean, `1` on corrupted storage or dangerous pickle opcodes and `2` on warnings such as NaNs, Infs, zero-norm embeddings, dead or collapsed LoRA layers, sub-4-bit sensitive GGUF tensors or non-allowlisted globals.
 
@@ -123,8 +123,8 @@ One command per file from cold process start on Linux WSL2 (Intel i5-10300H). Py
 | Format | Extensions | Local | Remote Range |
 | --- | --- | --- | --- |
 | PyTorch | `.pt`, `.pth`, `.ckpt`, `.bin`, `.pkl` | Non-executing pickle v0 to v5 VM, opcode audit incl. nested `_load_from_bytes`, stats, slice, diff | Inspect, check, schema diff (ZIP64 and legacy `.bin`) |
-| SafeTensors | `.safetensors`, `.safetensors.index.json` | Zero-copy mmap, FP8/BF16/F16/F32/F64/int stats, VRAM, LoRA Gram effective rank, sharded diff | Single and sharded inspect, slice, filtered stats, value diff |
-| GGUF | `.gguf` | v1 to v3 header, BPW, MoE offload, template audit, pure-Rust dequant (`q4_0..q8_0`, `iq4_nl`, `q2_k..q8_k`, `iq4_xs`) | Inspect, block slice, aligned HF/GGUF value diff |
+| SafeTensors | `.safetensors`, `.safetensors.index.json` | Zero-copy mmap, FP8/BF16/F16/F32/F64/int stats, VRAM, LoRA Gram effective rank, sharded inspect/slice/diff | Single and sharded inspect, slice, filtered stats, value diff |
+| GGUF | `.gguf` | v1 to v3 header, BPW, MoE offload, hybrid KV, template audit, pure-Rust dequant (`q4_0..q8_0`, `iq4_nl`, `mxfp4`, `f8_e4m3`, `q2_k..q8_k`, `iq4_xs`) | Inspect, block slice, aligned HF/GGUF value diff |
 | Parquet | `.parquet`, `.pq` | Thrift footer (<1 ms), Zstd/Snappy/Gzip/LZ4 slice and stats, embedding zero-norm checks | Inspect, projected slice, stats, schema diff |
 | ONNX | `.onnx` | Streaming Protobuf reader skipping weight payloads, op histogram, external sidecar checks | Inspect, schema diff |
 | NumPy | `.npy`, `.npz` | v1 to v3 headers, streaming `.npz` header peek without decompression | `.npy` inspect, slice, value diff |

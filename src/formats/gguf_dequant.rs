@@ -1,8 +1,8 @@
 //! Pure-Rust GGML/GGUF block dequantizers (zero C deps, zero unsafe).
 //!
 //! Block layouts and formulas match `llama.cpp` `ggml/src/ggml-quants.c` bit-for-bit:
-//! - Unquantized: `f32`, `f16`, `bf16`, `f64`, `i8`, `i16`, `i32`, `i64`
-//! - Legacy 32-element blocks: `q4_0` (18 B), `q4_1` (20 B), `q5_0` (22 B), `q5_1` (24 B), `q8_0` (34 B), `iq4_nl` (18 B)
+//! - Unquantized: `f32`, `f16`, `bf16`, `f8_e4m3`, `f64`, `i8`, `i16`, `i32`, `i64`
+//! - Legacy & MX 32-element blocks: `q4_0` (18 B), `q4_1` (20 B), `q5_0` (22 B), `q5_1` (24 B), `q8_0` (34 B), `iq4_nl` (18 B), `mxfp4` (17 B)
 //! - K-quants & I-quants (256-element super-blocks): `q2_k` (84 B), `q3_k` (110 B), `q4_k` (144 B), `q5_k` (176 B), `q6_k` (210 B), `q8_k` (292 B), `iq4_xs` (136 B)
 
 use crate::ir::NumericStats;
@@ -15,6 +15,21 @@ const QK_K: usize = 256;
 pub const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
+
+/// Doubled OCP FP4 E2M1 grid values from `llama.cpp` (`kvalues_mxfp4`).
+pub const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Decode an OCP E8M0 shared exponent byte to `0.5 * 2^(x - 127)`, matching
+/// `llama.cpp` `ggml_e8m0_to_fp32_half` bit-for-bit.
+#[inline]
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits: u32 = if x < 2 {
+        0x0020_0000u32 << (x as u32)
+    } else {
+        ((x as u32) - 1) << 23
+    };
+    f32::from_bits(bits)
+}
 
 #[inline]
 fn f16_le(bytes: &[u8]) -> f32 {
@@ -31,6 +46,7 @@ pub fn quant_block_geometry(dtype: &str) -> Option<(usize, usize)> {
         "q5_1" => Some((QK_LEGACY, 24)),
         "q8_0" => Some((QK_LEGACY, 34)),
         "iq4_nl" => Some((QK_LEGACY, 18)),
+        "mxfp4" => Some((QK_LEGACY, 17)),
         "q2_k" => Some((QK_K, 84)),
         "q3_k" => Some((QK_K, 110)),
         "q4_k" => Some((QK_K, 144)),
@@ -45,7 +61,7 @@ pub fn quant_block_geometry(dtype: &str) -> Option<(usize, usize)> {
 fn is_unquantized_gguf_dtype(dtype: &str) -> bool {
     matches!(
         dtype,
-        "f32" | "f16" | "bf16" | "f64" | "i8" | "i16" | "i32" | "i64"
+        "f32" | "f16" | "bf16" | "f8_e4m3" | "f64" | "i8" | "i16" | "i32" | "i64"
     )
 }
 
@@ -324,6 +340,16 @@ pub fn dequant_block_iq4_nl(block: &[u8], out: &mut [f32; QK_LEGACY]) {
     }
 }
 
+pub fn dequant_block_mxfp4(block: &[u8], out: &mut [f32; QK_LEGACY]) {
+    let d = e8m0_to_fp32_half(block[0]);
+    let qs = &block[1..17];
+    for j in 0..16 {
+        let b = qs[j];
+        out[j] = (KVALUES_MXFP4[(b & 0x0F) as usize] as f32) * d;
+        out[j + 16] = (KVALUES_MXFP4[(b >> 4) as usize] as f32) * d;
+    }
+}
+
 pub fn dequant_block_iq4_xs(block: &[u8], out: &mut [f32; QK_K]) {
     let d = f16_le(&block[0..2]);
     let scales_h = u16::from_le_bytes([block[2], block[3]]);
@@ -375,6 +401,10 @@ fn decode_one_block<'a>(
         }
         "iq4_nl" => {
             dequant_block_iq4_nl(block, buf32);
+            Some(&buf32[..])
+        }
+        "mxfp4" => {
+            dequant_block_mxfp4(block, buf32);
             Some(&buf32[..])
         }
         "q2_k" => {

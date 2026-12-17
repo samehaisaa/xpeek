@@ -9,15 +9,76 @@ pub const LORA_EIGENSOLVER_MAX_RANK: usize = 128;
 
 // --- GPU Fit & VRAM Formatting ---
 
-fn estimate_gpu_fit(
+#[derive(Debug, Clone, Copy, Default)]
+struct KvCacheSpec {
+    /// Bytes/token in FP16 for full global attention layers (grows linearly with ctx).
+    full_bpt_fp16: u64,
+    /// Bytes/token in FP16 for sliding-window layers (capped at `min(ctx, sliding_window)`).
+    sliding_bpt_fp16: u64,
+    /// Sliding window token cap (0 when there are no sliding-window layers).
+    sliding_window: u64,
+    /// Fixed per-sequence recurrent state bytes (FP32) for linear-attention / SSM / DeltaNet layers.
+    fixed_state_bytes: u64,
+}
+
+impl KvCacheSpec {
+    fn linear(bpt_fp16: u64) -> Self {
+        Self {
+            full_bpt_fp16: bpt_fp16,
+            sliding_bpt_fp16: 0,
+            sliding_window: 0,
+            fixed_state_bytes: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.full_bpt_fp16 == 0 && self.sliding_bpt_fp16 == 0 && self.fixed_state_bytes == 0
+    }
+
+    fn fp16_bytes_at(&self, ctx: u64) -> u64 {
+        let full = self.full_bpt_fp16.saturating_mul(ctx);
+        let swa_ctx = if self.sliding_window > 0 {
+            ctx.min(self.sliding_window)
+        } else {
+            0
+        };
+        let swa = self.sliding_bpt_fp16.saturating_mul(swa_ctx);
+        full.saturating_add(swa)
+            .saturating_add(self.fixed_state_bytes)
+    }
+
+    fn q8_0_bytes_at(&self, ctx: u64) -> u64 {
+        let full = self.full_bpt_fp16.saturating_mul(ctx);
+        let swa_ctx = if self.sliding_window > 0 {
+            ctx.min(self.sliding_window)
+        } else {
+            0
+        };
+        let swa = self.sliding_bpt_fp16.saturating_mul(swa_ctx);
+        // Q8_0 KV cache uses 17/16 bytes per scalar (34 bytes per 32-element block) vs 2 bytes for FP16.
+        // Recurrent SSM/DeltaNet states stay in FP32.
+        let attn_q8 = full.saturating_add(swa).saturating_mul(17) / 32;
+        attn_q8.saturating_add(self.fixed_state_bytes)
+    }
+
+    fn reported_bpt_fp16(&self) -> Option<u64> {
+        if self.full_bpt_fp16 > 0 {
+            Some(self.full_bpt_fp16)
+        } else if self.sliding_bpt_fp16 > 0 {
+            Some(self.sliding_bpt_fp16)
+        } else {
+            None
+        }
+    }
+}
+
+fn estimate_gpu_fit_spec(
     weights_bytes: u64,
-    kv_bytes_per_tok_fp16: Option<u64>,
+    kv_spec: Option<KvCacheSpec>,
     max_ctx: Option<u64>,
 ) -> String {
     let ctx_tier = max_ctx.map(|m| m.min(8192)).unwrap_or(8192);
-    let kv_8k = kv_bytes_per_tok_fp16
-        .map(|bpt| bpt.saturating_mul(ctx_tier))
-        .unwrap_or(0);
+    let kv_8k = kv_spec.map(|s| s.fp16_bytes_at(ctx_tier)).unwrap_or(0);
     let need = ((weights_bytes.saturating_add(kv_8k)) as f64 * 1.10) as u64;
     const GB: u64 = 1024 * 1024 * 1024;
     if need <= 8 * GB {
@@ -42,12 +103,24 @@ fn estimate_gpu_fit(
     }
 }
 
-fn format_vram_tiers(
+fn estimate_gpu_fit(
     weights_bytes: u64,
     kv_bytes_per_tok_fp16: Option<u64>,
     max_ctx: Option<u64>,
 ) -> String {
-    let Some(bpt) = kv_bytes_per_tok_fp16.filter(|&v| v > 0) else {
+    estimate_gpu_fit_spec(
+        weights_bytes,
+        kv_bytes_per_tok_fp16.map(KvCacheSpec::linear),
+        max_ctx,
+    )
+}
+
+fn format_vram_tiers_spec(
+    weights_bytes: u64,
+    kv_spec: Option<KvCacheSpec>,
+    max_ctx: Option<u64>,
+) -> String {
+    let Some(spec) = kv_spec.filter(|s| !s.is_empty()) else {
         return format!("{} weights", human_bytes(weights_bytes));
     };
     let cap_ctx = max_ctx.unwrap_or(32_768);
@@ -65,7 +138,7 @@ fn format_vram_tiers(
     if tiers.is_empty() && cap_ctx > 0 {
         tiers.push((cap_ctx, format!("{cap_ctx}")));
     }
-    // Keep at most 3 tiers for crisp display (4K, 8K, 32K, or 8K, 32K, 128K when 128K supported).
+    // Keep at most 3 tiers for crisp display (4K, 8K, 32K).
     let shown: &[(u64, String)] = if tiers.len() > 3 {
         &tiers[..3]
     } else {
@@ -73,16 +146,17 @@ fn format_vram_tiers(
     };
     let fp16_parts: Vec<String> = shown
         .iter()
-        .map(|(ctx, lbl)| format!("+{} @{lbl}", human_bytes(bpt.saturating_mul(*ctx))))
+        .map(|(ctx, lbl)| format!("+{} @{lbl}", human_bytes(spec.fp16_bytes_at(*ctx))))
         .collect();
-    // Q8_0 KV cache uses 17/16 bytes per scalar (34 bytes per 32-element block) vs 2 bytes for FP16.
     let q8_8k = shown
         .iter()
         .find(|(ctx, _)| *ctx == 8192)
         .or_else(|| shown.first())
         .map(|(ctx, lbl)| {
-            let q8_bytes = bpt.saturating_mul(*ctx).saturating_mul(17) / 32;
-            format!(" | +{} @{lbl} q8_0 kv", human_bytes(q8_bytes))
+            format!(
+                " | +{} @{lbl} q8_0 kv",
+                human_bytes(spec.q8_0_bytes_at(*ctx))
+            )
         })
         .unwrap_or_default();
 
@@ -152,7 +226,18 @@ pub fn attach_moe_offload_line(summary: &mut ModelSummary, routed_bytes: u64, is
     ));
 }
 
-/// Compute SHA-256 short digest (12 hex chars) of a raw GGUF `tokenizer.chat_template`.
+/// Extracted chat template and special-token metadata from Hugging Face sibling files.
+#[derive(Debug, Clone, Default)]
+pub struct ChatTemplateInfo {
+    pub raw_template: Option<String>,
+    pub bos_token_id: Option<String>,
+    pub eos_token_id: Option<String>,
+    pub bos_token: Option<String>,
+    pub eos_token: Option<String>,
+    pub source: Option<String>,
+}
+
+/// Compute SHA-256 short digest (12 hex chars) of a raw chat template string.
 pub fn hash_chat_template(template: &str) -> String {
     let digest = Sha256::digest(template.as_bytes());
     let mut out = String::with_capacity(12);
@@ -162,7 +247,198 @@ pub fn hash_chat_template(template: &str) -> String {
     out
 }
 
-/// Summarize GGUF `tokenizer.chat_template` capabilities and BOS/EOS token IDs.
+/// High-precision linter for common Jinja chat-template syntax and runtime pitfalls.
+pub fn lint_chat_template(template: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    if template.trim().is_empty() {
+        issues.push("empty chat_template string".to_string());
+        return issues;
+    }
+    if template.contains("[::-1]") {
+        issues.push(
+            "uses Python reverse slice [::-1] (breaks llama.cpp/minja Jinja runtimes)".to_string(),
+        );
+    }
+
+    let bytes = template.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_raw = false;
+    let mut if_depth: i32 = 0;
+    let mut for_depth: i32 = 0;
+    let mut macro_depth: i32 = 0;
+    let mut bad_close: Option<&'static str> = None;
+    let mut unbalanced = false;
+
+    while i + 1 < len {
+        if bytes[i] == b'{' && bytes[i + 1] == b'#' {
+            // Jinja comment `{# ... #}`
+            let mut j = i + 2;
+            let mut closed = false;
+            while j + 1 < len {
+                if bytes[j] == b'#' && bytes[j + 1] == b'}' {
+                    i = j + 2;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                unbalanced = true;
+                break;
+            }
+            continue;
+        }
+        if bytes[i] == b'{' && bytes[i + 1] == b'%' {
+            let mut j = i + 2;
+            let mut quote: u8 = 0;
+            let mut closed = false;
+            while j + 1 < len {
+                let b = bytes[j];
+                if quote != 0 {
+                    if b == b'\\' && j + 1 < len {
+                        j += 2;
+                        continue;
+                    }
+                    if b == quote {
+                        quote = 0;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if b == b'\'' || b == b'"' {
+                    quote = b;
+                    j += 1;
+                    continue;
+                }
+                if b == b'%' && bytes[j + 1] == b'}' {
+                    let inner = &template[i + 2..j];
+                    let trimmed = inner
+                        .trim_start_matches(['-', '+'])
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace());
+                    let kw_end = trimmed
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(trimmed.len());
+                    let kw = &trimmed[..kw_end];
+                    if in_raw {
+                        if kw == "endraw" {
+                            in_raw = false;
+                        }
+                    } else {
+                        match kw {
+                            "raw" => in_raw = true,
+                            "if" => if_depth += 1,
+                            "endif" => {
+                                if if_depth == 0 {
+                                    bad_close.get_or_insert("unexpected {% endif %}");
+                                } else {
+                                    if_depth -= 1;
+                                }
+                            }
+                            "for" => for_depth += 1,
+                            "endfor" => {
+                                if for_depth == 0 {
+                                    bad_close.get_or_insert("unexpected {% endfor %}");
+                                } else {
+                                    for_depth -= 1;
+                                }
+                            }
+                            "macro" => macro_depth += 1,
+                            "endmacro" => {
+                                if macro_depth == 0 {
+                                    bad_close.get_or_insert("unexpected {% endmacro %}");
+                                } else {
+                                    macro_depth -= 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    i = j + 2;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                unbalanced = true;
+                break;
+            }
+            continue;
+        }
+        if !in_raw && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let mut j = i + 2;
+            let mut quote: u8 = 0;
+            let mut closed = false;
+            while j + 1 < len {
+                let b = bytes[j];
+                if quote != 0 {
+                    if b == b'\\' && j + 1 < len {
+                        j += 2;
+                        continue;
+                    }
+                    if b == quote {
+                        quote = 0;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if b == b'\'' || b == b'"' {
+                    quote = b;
+                    j += 1;
+                    continue;
+                }
+                if b == b'}' && bytes[j + 1] == b'}' {
+                    i = j + 2;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                unbalanced = true;
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if unbalanced {
+        issues.push("unbalanced Jinja delimiters ({%, {{, or {# not closed)".to_string());
+    }
+    if let Some(msg) = bad_close {
+        issues.push(msg.to_string());
+    }
+    if if_depth > 0 {
+        issues.push(format!("unclosed {{% if %}} block ({if_depth} remaining)"));
+    }
+    if for_depth > 0 {
+        issues.push(format!(
+            "unclosed {{% for %}} block ({for_depth} remaining)"
+        ));
+    }
+    if macro_depth > 0 {
+        issues.push(format!(
+            "unclosed {{% macro %}} block ({macro_depth} remaining)"
+        ));
+    }
+    issues
+}
+
+/// Emit `Warn` anomalies when a chat template contains known syntax or runtime pitfalls.
+pub fn audit_chat_template(target: &str, template: &str, anomalies: &mut Vec<Anomaly>) {
+    for msg in lint_chat_template(template) {
+        anomalies.push(Anomaly {
+            severity: Severity::Warn,
+            code: "chat_template_pitfall".to_string(),
+            target: target.to_string(),
+            message: msg,
+        });
+    }
+}
+
+/// Summarize `tokenizer.chat_template` / HF chat template capabilities and BOS/EOS tokens.
 pub fn summarize_chat_template(
     raw_template: Option<&str>,
     bos_id: Option<&str>,
@@ -189,6 +465,10 @@ pub fn summarize_chat_template(
         } else {
             parts.push(format!("{kind} ({}) | sha256:{hash}", caps.join(", ")));
         }
+        let pitfalls = lint_chat_template(tpl);
+        if !pitfalls.is_empty() {
+            parts.push(format!("warn: {} pitfall(s)", pitfalls.len()));
+        }
     }
     let mut tok_parts = Vec::new();
     if let Some(b) = bos_id {
@@ -205,6 +485,132 @@ pub fn summarize_chat_template(
     } else {
         Some(parts.join(" | "))
     }
+}
+
+pub fn summarize_chat_template_info(info: &ChatTemplateInfo) -> Option<String> {
+    let bos = info.bos_token_id.as_deref().or(info.bos_token.as_deref());
+    let eos = info.eos_token_id.as_deref().or(info.eos_token.as_deref());
+    summarize_chat_template(info.raw_template.as_deref(), bos, eos)
+}
+
+fn json_token_id_str(val: &Value, key: &str) -> Option<String> {
+    match val.get(key)? {
+        Value::Number(n) => n.as_u64().map(|v| v.to_string()),
+        Value::Array(arr) => {
+            let ids: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_u64().map(|v| v.to_string()))
+                .collect();
+            if ids.is_empty() {
+                None
+            } else {
+                Some(ids.join(","))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn json_token_text(val: &Value, key: &str) -> Option<String> {
+    match val.get(key)? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Object(obj) => obj
+            .get("content")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Parse HF `tokenizer_config.json`, sibling `chat_template.jinja`, and `config.json`
+/// into normalized chat-template & BOS/EOS metadata.
+pub fn parse_hf_chat_template(
+    tokenizer_cfg_json: Option<&str>,
+    jinja_file: Option<&str>,
+    config_json: Option<&str>,
+) -> Option<ChatTemplateInfo> {
+    let mut info = ChatTemplateInfo::default();
+
+    if let Some(j) = jinja_file.filter(|s| !s.is_empty()) {
+        info.raw_template = Some(j.to_string());
+        info.source = Some("chat_template.jinja".to_string());
+    }
+
+    if let Some(raw_tok) = tokenizer_cfg_json {
+        if let Ok(tok_val) = serde_json::from_str::<Value>(raw_tok) {
+            if info.raw_template.is_none() {
+                match tok_val.get("chat_template") {
+                    Some(Value::String(s)) => {
+                        info.raw_template = Some(s.clone());
+                        info.source = Some("tokenizer_config.json".to_string());
+                    }
+                    Some(Value::Array(arr)) => {
+                        let picked = arr
+                            .iter()
+                            .find(|item| {
+                                item.get("name").and_then(|n| n.as_str()) == Some("default")
+                            })
+                            .or_else(|| arr.first());
+                        if let Some(tpl) = picked
+                            .and_then(|item| item.get("template"))
+                            .and_then(|t| t.as_str())
+                        {
+                            info.raw_template = Some(tpl.to_string());
+                            info.source = Some("tokenizer_config.json".to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            info.bos_token = json_token_text(&tok_val, "bos_token");
+            info.eos_token = json_token_text(&tok_val, "eos_token");
+            info.bos_token_id = json_token_id_str(&tok_val, "bos_token_id");
+            info.eos_token_id = json_token_id_str(&tok_val, "eos_token_id");
+        }
+    }
+
+    if let Some(raw_cfg) = config_json {
+        if let Ok(root) = serde_json::from_str::<Value>(raw_cfg) {
+            let cfg = root.get("text_config").unwrap_or(&root);
+            if info.bos_token_id.is_none() {
+                info.bos_token_id = json_token_id_str(cfg, "bos_token_id")
+                    .or_else(|| json_token_id_str(&root, "bos_token_id"));
+            }
+            if info.eos_token_id.is_none() {
+                info.eos_token_id = json_token_id_str(cfg, "eos_token_id")
+                    .or_else(|| json_token_id_str(&root, "eos_token_id"));
+            }
+        }
+    }
+
+    if info.raw_template.is_some()
+        || info.bos_token_id.is_some()
+        || info.eos_token_id.is_some()
+        || info.bos_token.is_some()
+        || info.eos_token.is_some()
+    {
+        Some(info)
+    } else {
+        None
+    }
+}
+
+fn read_sibling_small_text(dir: &Path, filename: &str, max_bytes: u64) -> Option<String> {
+    let p = dir.join(filename);
+    let meta = fs::metadata(&p).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(p).ok()
+}
+
+pub fn load_sibling_chat_template(artifact_path: &Path) -> Option<ChatTemplateInfo> {
+    let dir = artifact_path.parent()?;
+    let tok_cfg = read_sibling_small_text(dir, "tokenizer_config.json", 2 * 1024 * 1024);
+    let jinja = read_sibling_small_text(dir, "chat_template.jinja", 512 * 1024);
+    let cfg = read_sibling_small_text(dir, "config.json", 2 * 1024 * 1024);
+    parse_hf_chat_template(tok_cfg.as_deref(), jinja.as_deref(), cfg.as_deref())
 }
 
 fn is_sub_4bit_quant(dtype: &str) -> bool {
@@ -320,8 +726,184 @@ fn json_u64(val: &Value, keys: &[&str]) -> Option<u64> {
     None
 }
 
+fn format_hybrid_attention_label(
+    base: &str,
+    full_layers: u64,
+    sliding_layers: u64,
+    sliding_window: u64,
+    linear_layers: u64,
+) -> String {
+    if sliding_layers == 0 && linear_layers == 0 {
+        return base.to_string();
+    }
+    if full_layers == 0 && linear_layers == 0 && sliding_layers > 0 && sliding_window > 0 {
+        return format!("{base} (swa {sliding_window})");
+    }
+    let mut parts = Vec::new();
+    if full_layers > 0 {
+        parts.push(format!("{full_layers} full"));
+    }
+    if sliding_layers > 0 && sliding_window > 0 {
+        parts.push(format!("{sliding_layers} swa {sliding_window}"));
+    }
+    if linear_layers > 0 {
+        parts.push(format!("{linear_layers} linear"));
+    }
+    if parts.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({})", parts.join(" + "))
+    }
+}
+
+fn resolve_hf_layer_breakdown(
+    cfg: &Value,
+    arch: &str,
+    n_layers: u64,
+    max_ctx: Option<u64>,
+) -> (u64, u64, u64, u64) {
+    let sliding_window = json_u64(cfg, &["sliding_window"]).filter(|&w| w > 0);
+    let use_swa = cfg.get("use_sliding_window").and_then(|v| v.as_bool());
+
+    // 1. Explicit `layer_types` array (Transformers >= 4.50: Gemma 3, Qwen3.5, Ministral, etc.)
+    if let Some(arr) = cfg.get("layer_types").and_then(|v| v.as_array()) {
+        if !arr.is_empty() {
+            let mut full_l = 0u64;
+            let mut swa_l = 0u64;
+            let mut linear_l = 0u64;
+            for item in arr {
+                let s = item.as_str().unwrap_or("").to_ascii_lowercase();
+                if s.contains("linear")
+                    || s.contains("mamba")
+                    || s.contains("deltanet")
+                    || s.contains("recurrent")
+                    || s == "ssm"
+                {
+                    linear_l += 1;
+                } else if s.contains("sliding") || s.contains("local") || s.contains("chunked") {
+                    if sliding_window.is_some() {
+                        swa_l += 1;
+                    } else {
+                        full_l += 1;
+                    }
+                } else if !s.is_empty() {
+                    full_l += 1;
+                }
+            }
+            if full_l + swa_l + linear_l > 0 {
+                return (full_l, swa_l, sliding_window.unwrap_or(0), linear_l);
+            }
+        }
+    }
+
+    // 2. Explicit `full_attention_interval` (Qwen3.5 / Qwen3-Next / hybrid models)
+    if let Some(interval) = json_u64(cfg, &["full_attention_interval"]).filter(|&p| p > 1) {
+        let lower_arch = arch.to_ascii_lowercase();
+        let has_linear_cfg = json_u64(
+            cfg,
+            &[
+                "linear_num_key_heads",
+                "linear_num_value_heads",
+                "linear_key_head_dim",
+            ],
+        )
+        .is_some()
+            || lower_arch.contains("qwen3_5")
+            || lower_arch.contains("qwen35")
+            || lower_arch.contains("qwen3_next")
+            || lower_arch.contains("qwen3next")
+            || lower_arch.contains("mamba")
+            || lower_arch.contains("jamba");
+        let full_l = n_layers / interval;
+        let rest_l = n_layers.saturating_sub(full_l);
+        if has_linear_cfg {
+            return (full_l, 0, 0, rest_l);
+        }
+        if let Some(sw) = sliding_window {
+            if use_swa != Some(false) {
+                return (full_l, rest_l, sw, 0);
+            }
+        }
+    }
+
+    // 3. Explicit `sliding_window_pattern` / `_sliding_window_pattern` (Gemma 3 classic config)
+    if let Some(sw) = sliding_window {
+        if use_swa != Some(false) {
+            let pat_val = cfg
+                .get("sliding_window_pattern")
+                .or_else(|| cfg.get("_sliding_window_pattern"));
+            if let Some(Value::Array(arr)) = pat_val {
+                let mut swa_l = 0u64;
+                let mut full_l = 0u64;
+                for v in arr {
+                    if v.as_bool() == Some(true) || v.as_u64() == Some(1) {
+                        swa_l += 1;
+                    } else {
+                        full_l += 1;
+                    }
+                }
+                if swa_l + full_l > 0 {
+                    return (full_l, swa_l, sw, 0);
+                }
+            } else if let Some(p) = pat_val.and_then(|v| v.as_u64()).filter(|&p| p > 1) {
+                let full_l = n_layers / p;
+                let swa_l = n_layers.saturating_sub(full_l);
+                return (full_l, swa_l, sw, 0);
+            }
+
+            let lower_arch = arch.to_ascii_lowercase();
+            if lower_arch == "gemma2" || lower_arch == "gpt_oss" || lower_arch == "gpt-oss" {
+                let full_l = n_layers / 2;
+                let swa_l = n_layers.saturating_sub(full_l);
+                return (full_l, swa_l, sw, 0);
+            }
+            if lower_arch == "gemma3" || lower_arch == "gemma3_text" || lower_arch == "gemma3n" {
+                let full_l = n_layers / 6;
+                let swa_l = n_layers.saturating_sub(full_l);
+                return (full_l, swa_l, sw, 0);
+            }
+
+            // 4. Pure sliding window across all layers (e.g. Mistral-7B-v0.1), avoiding Qwen2 false positives
+            //    where `use_sliding_window` is false or `max_window_layers` is set.
+            if cfg.get("max_window_layers").is_none() && max_ctx.map(|mc| sw < mc).unwrap_or(true) {
+                return (0, n_layers, sw, 0);
+            }
+        }
+    }
+
+    (n_layers, 0, 0, 0)
+}
+
+fn hf_linear_state_bytes(cfg: &Value, linear_layers: u64) -> u64 {
+    if linear_layers == 0 {
+        return 0;
+    }
+    let v_heads = json_u64(cfg, &["linear_num_value_heads", "linear_num_key_heads"]).unwrap_or(0);
+    let k_heads = json_u64(cfg, &["linear_num_key_heads"]).unwrap_or(v_heads);
+    let k_dim = json_u64(cfg, &["linear_key_head_dim"]).unwrap_or(0);
+    let v_dim = json_u64(cfg, &["linear_value_head_dim"]).unwrap_or(k_dim);
+    let conv_k = json_u64(cfg, &["linear_conv_kernel_dim"]).unwrap_or(4);
+    if v_heads == 0 || k_dim == 0 || v_dim == 0 {
+        return 0;
+    }
+    // FP32 recurrent DeltaNet/linear-attention state [v_heads, k_dim, v_dim] + short conv buffer.
+    let recurrent = v_heads
+        .saturating_mul(k_dim)
+        .saturating_mul(v_dim)
+        .saturating_mul(4);
+    let conv_channels = k_heads
+        .saturating_mul(k_dim)
+        .saturating_mul(2)
+        .saturating_add(v_heads.saturating_mul(v_dim));
+    let conv = conv_k
+        .saturating_sub(1)
+        .saturating_mul(conv_channels)
+        .saturating_mul(4);
+    linear_layers.saturating_mul(recurrent.saturating_add(conv))
+}
+
 /// Analyze Hugging Face `config.json` alongside model tensors to produce architecture,
-/// MoE active/total params, GQA/MLA KV-cache VRAM estimates, and GPU fit hints.
+/// MoE active/total params, GQA/MLA/hybrid KV-cache VRAM estimates, and GPU fit hints.
 pub fn analyze_model_config(
     config_json: &str,
     weights_bytes: u64,
@@ -361,17 +943,17 @@ pub fn analyze_model_config(
         ],
     );
 
-    // Attention mode & exact FP16 KV-cache bytes/token.
+    // Attention mode & exact FP16 KV-cache spec (including sliding-window and hybrid linear-attention layers).
     let kv_lora_rank = json_u64(cfg, &["kv_lora_rank"]);
     let qk_rope_head_dim = json_u64(cfg, &["qk_rope_head_dim"]);
 
-    let (attention, kv_bytes_per_tok_fp16) = match (n_layers, kv_lora_rank, qk_rope_head_dim) {
+    let (attention, kv_spec) = match (n_layers, kv_lora_rank, qk_rope_head_dim) {
         (Some(l), Some(lora_r), Some(rope_d)) if l > 0 && lora_r > 0 => {
             // DeepSeek MLA caches compressed latent c_KV + decoupled k_R in FP16 (2 B/scalar).
             let bpt = l
                 .saturating_mul(lora_r.saturating_add(rope_d))
                 .saturating_mul(2);
-            ("MLA".to_string(), Some(bpt))
+            ("MLA".to_string(), Some(KvCacheSpec::linear(bpt)))
         }
         (Some(l), _, _) if l > 0 => {
             if let (Some(h), Some(kvh)) =
@@ -380,17 +962,27 @@ pub fn analyze_model_config(
                 let head_dim = json_u64(cfg, &["head_dim"])
                     .or_else(|| hidden_size.map(|hs| hs / h))
                     .unwrap_or(0);
-                let bpt = if head_dim > 0 {
-                    Some(
-                        l.saturating_mul(kvh)
-                            .saturating_mul(2)
-                            .saturating_mul(head_dim)
-                            .saturating_mul(2),
-                    )
+                let base_label = attention_label(h, kvh);
+                let (full_l, swa_l, sw_win, linear_l) =
+                    resolve_hf_layer_breakdown(cfg, &arch, l, max_ctx);
+                let label =
+                    format_hybrid_attention_label(&base_label, full_l, swa_l, sw_win, linear_l);
+                let spec = if head_dim > 0 {
+                    let per_layer_bpt = kvh
+                        .saturating_mul(2)
+                        .saturating_mul(head_dim)
+                        .saturating_mul(2);
+                    let fixed_state_bytes = hf_linear_state_bytes(cfg, linear_l);
+                    Some(KvCacheSpec {
+                        full_bpt_fp16: full_l.saturating_mul(per_layer_bpt),
+                        sliding_bpt_fp16: swa_l.saturating_mul(per_layer_bpt),
+                        sliding_window: sw_win,
+                        fixed_state_bytes,
+                    })
                 } else {
                     None
                 };
-                (attention_label(h, kvh), bpt)
+                (label, spec)
             } else {
                 ("unknown".to_string(), None)
             }
@@ -421,8 +1013,9 @@ pub fn analyze_model_config(
         _ => None,
     };
 
-    let vram_line = format_vram_tiers(weights_bytes, kv_bytes_per_tok_fp16, max_ctx);
-    let gpu_fit = estimate_gpu_fit(weights_bytes, kv_bytes_per_tok_fp16, max_ctx);
+    let kv_bytes_per_tok_fp16 = kv_spec.and_then(|s| s.reported_bpt_fp16());
+    let vram_line = format_vram_tiers_spec(weights_bytes, kv_spec, max_ctx);
+    let gpu_fit = estimate_gpu_fit_spec(weights_bytes, kv_spec, max_ctx);
     let effective_bpw = compute_effective_bpw(weights_bytes, total_params);
 
     Some(ModelSummary {
@@ -452,6 +1045,25 @@ pub fn summarize_gguf_metadata(
     total_params: u64,
     tensors: &[(String, u64)],
 ) -> Option<ModelSummary> {
+    summarize_gguf_metadata_with_arrays(
+        metadata,
+        &BTreeMap::new(),
+        weights_bytes,
+        total_params,
+        tensors,
+    )
+}
+
+/// Build `ModelSummary` from GGUF metadata plus full per-layer numeric/bool arrays
+/// (e.g. `{arch}.attention.head_count_kv` with zeros on linear/SSM layers, or
+/// `{arch}.attention.sliding_window_pattern` bool arrays on Gemma 3).
+pub fn summarize_gguf_metadata_with_arrays(
+    metadata: &BTreeMap<String, String>,
+    layer_arrays: &BTreeMap<String, Vec<u64>>,
+    weights_bytes: u64,
+    total_params: u64,
+    tensors: &[(String, u64)],
+) -> Option<ModelSummary> {
     if weights_bytes == 0 {
         return None;
     }
@@ -463,7 +1075,12 @@ pub fn summarize_gguf_metadata(
     };
     let n_layers = get_u64("block_count")?;
     let hidden_size = get_u64("embedding_length");
-    let n_heads = get_u64("attention.head_count")?;
+    let head_count_key = format!("{arch}.attention.head_count");
+    let n_heads = get_u64("attention.head_count").or_else(|| {
+        layer_arrays
+            .get(&head_count_key)
+            .and_then(|arr| arr.iter().copied().find(|&v| v > 0))
+    })?;
     if n_layers == 0 || n_heads == 0 {
         return None;
     }
@@ -473,28 +1090,174 @@ pub fn summarize_gguf_metadata(
     let val_len = get_u64("attention.value_length");
     let max_ctx = get_u64("context_length");
 
-    let (attention, kv_bytes_per_tok_fp16) = if let Some(lora_r) = kv_lora_rank.filter(|&v| v > 0) {
+    let (attention, kv_spec) = if let Some(lora_r) = kv_lora_rank.filter(|&v| v > 0) {
         let rope_d = get_u64("rope.dimension_count").unwrap_or(64);
         let bpt = n_layers
             .saturating_mul(lora_r.saturating_add(rope_d))
             .saturating_mul(2);
-        ("MLA".to_string(), Some(bpt))
+        ("MLA".to_string(), Some(KvCacheSpec::linear(bpt)))
     } else {
         let kv_key = format!("{arch}.attention.head_count_kv");
-        let n_kv_heads = match metadata.get(&kv_key) {
-            Some(raw) => raw.parse::<u64>().ok()?,
-            None => n_heads,
-        };
         let head_dim_k = key_len.or_else(|| hidden_size.map(|hs| hs / n_heads))?;
         let head_dim_v = val_len.unwrap_or(head_dim_k);
-        if n_kv_heads == 0 || head_dim_k == 0 {
+        if head_dim_k == 0 {
             return None;
         }
-        let bpt = n_layers
-            .saturating_mul(n_kv_heads)
-            .saturating_mul(head_dim_k.saturating_add(head_dim_v))
-            .saturating_mul(2);
-        (attention_label(n_heads, n_kv_heads), Some(bpt))
+        let bpt_per_kv_head = head_dim_k.saturating_add(head_dim_v).saturating_mul(2);
+
+        // Per-layer KV head count array (e.g. Qwen3.5 / hybrid models with 0 on SSM/DeltaNet layers)
+        let (per_layer_kvh, rep_kvh, linear_layers) = if let Some(arr) = layer_arrays.get(&kv_key) {
+            if arr.is_empty() {
+                return None;
+            }
+            let lin = arr.iter().filter(|&&v| v == 0).count() as u64;
+            let rep = arr.iter().copied().find(|&v| v > 0)?;
+            (Some(arr.clone()), rep, lin)
+        } else {
+            let n_kv_heads = match metadata.get(&kv_key) {
+                Some(raw) => raw.parse::<u64>().ok()?,
+                None => n_heads,
+            };
+            if n_kv_heads == 0 {
+                return None;
+            }
+            let lower_arch = arch.to_ascii_lowercase();
+            let has_ssm = get_u64("ssm.state_size").is_some()
+                || get_u64("ssm.inner_size").is_some()
+                || lower_arch.contains("qwen35")
+                || lower_arch.contains("qwen3next")
+                || lower_arch.contains("mamba")
+                || lower_arch.contains("jamba");
+            if let Some(interval) = get_u64("full_attention_interval").filter(|&p| p > 1 && has_ssm)
+            {
+                let full_l = n_layers / interval;
+                let lin = n_layers.saturating_sub(full_l);
+                let mut vec_kvh = Vec::with_capacity(n_layers as usize);
+                for idx in 0..n_layers {
+                    if (idx + 1) % interval == 0 {
+                        vec_kvh.push(n_kv_heads);
+                    } else {
+                        vec_kvh.push(0);
+                    }
+                }
+                (Some(vec_kvh), n_kv_heads, lin)
+            } else {
+                (None, n_kv_heads, 0)
+            }
+        };
+
+        let sliding_window = get_u64("attention.sliding_window").filter(|&w| w > 0);
+        let swa_pat_key = format!("{arch}.attention.sliding_window_pattern");
+        let lower_arch = arch.to_ascii_lowercase();
+
+        let (full_layers, sliding_layers, full_kvh_sum, sliding_kvh_sum) = if let Some(ref arr) =
+            per_layer_kvh
+        {
+            if let (Some(_sw), Some(pat_arr)) = (sliding_window, layer_arrays.get(&swa_pat_key)) {
+                let mut fl = 0u64;
+                let mut sl = 0u64;
+                let mut fk = 0u64;
+                let mut sk = 0u64;
+                for (idx, &kvh) in arr.iter().enumerate() {
+                    if kvh == 0 {
+                        continue;
+                    }
+                    if pat_arr.get(idx).copied().unwrap_or(0) != 0 {
+                        sl += 1;
+                        sk = sk.saturating_add(kvh);
+                    } else {
+                        fl += 1;
+                        fk = fk.saturating_add(kvh);
+                    }
+                }
+                (fl, sl, fk, sk)
+            } else {
+                let fl = arr.iter().filter(|&&v| v > 0).count() as u64;
+                let fk: u64 = arr.iter().copied().sum();
+                (fl, 0, fk, 0)
+            }
+        } else if let Some(sw) = sliding_window {
+            if let Some(pat_arr) = layer_arrays.get(&swa_pat_key) {
+                let sl = pat_arr.iter().filter(|&&v| v != 0).count() as u64;
+                let fl = (pat_arr.len() as u64).saturating_sub(sl);
+                (
+                    fl,
+                    sl,
+                    fl.saturating_mul(rep_kvh),
+                    sl.saturating_mul(rep_kvh),
+                )
+            } else if let Some(p) = get_u64("attention.sliding_window_pattern").filter(|&p| p > 1) {
+                let fl = n_layers / p;
+                let sl = n_layers.saturating_sub(fl);
+                (
+                    fl,
+                    sl,
+                    fl.saturating_mul(rep_kvh),
+                    sl.saturating_mul(rep_kvh),
+                )
+            } else if lower_arch == "gemma3" || lower_arch == "gemma3n" {
+                let fl = n_layers / 6;
+                let sl = n_layers.saturating_sub(fl);
+                (
+                    fl,
+                    sl,
+                    fl.saturating_mul(rep_kvh),
+                    sl.saturating_mul(rep_kvh),
+                )
+            } else if lower_arch == "gemma2" || lower_arch == "gpt-oss" || lower_arch == "gpt_oss" {
+                let fl = n_layers / 2;
+                let sl = n_layers.saturating_sub(fl);
+                (
+                    fl,
+                    sl,
+                    fl.saturating_mul(rep_kvh),
+                    sl.saturating_mul(rep_kvh),
+                )
+            } else if max_ctx.map(|mc| sw < mc).unwrap_or(true) {
+                (0, n_layers, 0, n_layers.saturating_mul(rep_kvh))
+            } else {
+                (n_layers, 0, n_layers.saturating_mul(rep_kvh), 0)
+            }
+        } else {
+            (n_layers, 0, n_layers.saturating_mul(rep_kvh), 0)
+        };
+
+        let fixed_state_bytes = if linear_layers > 0 {
+            let state_size = get_u64("ssm.state_size").unwrap_or(0);
+            let inner_size = get_u64("ssm.inner_size").unwrap_or(0);
+            let conv_k = get_u64("ssm.conv_kernel").unwrap_or(4);
+            let group_count = get_u64("ssm.group_count").unwrap_or(1);
+            if state_size > 0 && inner_size > 0 {
+                let recurrent = inner_size.saturating_mul(state_size).saturating_mul(4);
+                let conv_ch = inner_size
+                    .saturating_add(group_count.saturating_mul(state_size).saturating_mul(2));
+                let conv = conv_k
+                    .saturating_sub(1)
+                    .saturating_mul(conv_ch)
+                    .saturating_mul(4);
+                linear_layers.saturating_mul(recurrent.saturating_add(conv))
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let base_label = attention_label(n_heads, rep_kvh);
+        let label = format_hybrid_attention_label(
+            &base_label,
+            full_layers,
+            sliding_layers,
+            sliding_window.unwrap_or(0),
+            linear_layers,
+        );
+        let spec = KvCacheSpec {
+            full_bpt_fp16: full_kvh_sum.saturating_mul(bpt_per_kv_head),
+            sliding_bpt_fp16: sliding_kvh_sum.saturating_mul(bpt_per_kv_head),
+            sliding_window: sliding_window.unwrap_or(0),
+            fixed_state_bytes,
+        };
+        (label, Some(spec))
     };
 
     let num_experts = get_u64("expert_count").filter(|&e| e > 1);
@@ -504,8 +1267,9 @@ pub fn summarize_gguf_metadata(
         _ => None,
     };
 
-    let vram_line = format_vram_tiers(weights_bytes, kv_bytes_per_tok_fp16, max_ctx);
-    let gpu_fit = estimate_gpu_fit(weights_bytes, kv_bytes_per_tok_fp16, max_ctx);
+    let kv_bytes_per_tok_fp16 = kv_spec.and_then(|s| s.reported_bpt_fp16());
+    let vram_line = format_vram_tiers_spec(weights_bytes, kv_spec, max_ctx);
+    let gpu_fit = estimate_gpu_fit_spec(weights_bytes, kv_spec, max_ctx);
     let effective_bpw = compute_effective_bpw(weights_bytes, total_params);
 
     Some(ModelSummary {

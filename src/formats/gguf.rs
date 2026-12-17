@@ -106,6 +106,91 @@ fn read_kv_value(cur: &mut Cursor<'_>, vtype: u32, version: u32) -> Result<Strin
     }
 }
 
+fn should_capture_layer_array(key: &str) -> bool {
+    key.ends_with(".attention.head_count_kv")
+        || key.ends_with(".attention.head_count")
+        || key.ends_with(".attention.sliding_window_pattern")
+}
+
+fn read_kv_value_ext(
+    cur: &mut Cursor<'_>,
+    vtype: u32,
+    version: u32,
+    capture_array: bool,
+) -> Result<(String, Option<Vec<u64>>), String> {
+    if vtype == 9 && capture_array {
+        let elem_type = cur.read_u32()?;
+        let count = if version == 1 {
+            cur.read_u32()? as usize
+        } else {
+            cur.read_u64()? as usize
+        };
+        let mut preview = Vec::new();
+        let can_num = count <= 512 && matches!(elem_type, 0 | 1 | 2 | 3 | 4 | 5 | 7 | 10 | 11);
+        let mut nums = if can_num {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
+        for i in 0..count {
+            let (s, num_val) = match elem_type {
+                0 => {
+                    let v = cur.read_u8()?;
+                    (v.to_string(), Some(v as u64))
+                }
+                1 => {
+                    let v = cur.read_i8()?;
+                    (v.to_string(), Some(v.max(0) as u64))
+                }
+                2 => {
+                    let v = cur.read_u16()?;
+                    (v.to_string(), Some(v as u64))
+                }
+                3 => {
+                    let v = cur.read_i16()?;
+                    (v.to_string(), Some(v.max(0) as u64))
+                }
+                4 => {
+                    let v = cur.read_u32()?;
+                    (v.to_string(), Some(v as u64))
+                }
+                5 => {
+                    let v = cur.read_i32()?;
+                    (v.to_string(), Some(v.max(0) as u64))
+                }
+                7 => {
+                    let v = cur.read_u8()? != 0;
+                    (v.to_string(), Some(if v { 1 } else { 0 }))
+                }
+                10 => {
+                    let v = cur.read_u64()?;
+                    (v.to_string(), Some(v))
+                }
+                11 => {
+                    let v = cur.read_i64()?;
+                    (v.to_string(), Some(v.max(0) as u64))
+                }
+                other => (read_kv_value(cur, other, version)?, None),
+            };
+            if can_num {
+                if let Some(n) = num_val {
+                    nums.push(n);
+                }
+            }
+            if i < 3 {
+                preview.push(s);
+            }
+        }
+        let arr = if can_num && nums.len() == count {
+            Some(nums)
+        } else {
+            None
+        };
+        return Ok((format!("[{} items: {}...]", count, preview.join(", ")), arr));
+    }
+    Ok((read_kv_value(cur, vtype, version)?, None))
+}
+
 /// Maps ggml_type ID -> (name, block_elements, bytes_per_block).
 pub(crate) fn ggml_type_info(id: u32) -> (String, u64, u64) {
     match id {
@@ -141,6 +226,8 @@ pub(crate) fn ggml_type_info(id: u32) -> (String, u64, u64) {
         34 => ("tq1_0".into(), 256, 54),
         35 => ("tq2_0".into(), 256, 66),
         39 => ("mxfp4".into(), 32, 17),
+        40 => ("nvfp4".into(), 64, 36),
+        43 => ("f8_e4m3".into(), 1, 1),
         other => (format!("unknown({other})"), 1, 0),
     }
 }
@@ -162,6 +249,7 @@ pub(crate) struct ParsedGguf {
     pub version: u32,
     pub data_offset: u64,
     pub metadata: BTreeMap<String, String>,
+    pub layer_arrays: BTreeMap<String, Vec<u64>>,
     pub chat_template_raw: Option<String>,
     pub tensors: Vec<RawGgufTensor>,
 }
@@ -187,11 +275,16 @@ pub(crate) fn parse_gguf_header(mmap: &[u8]) -> Result<ParsedGguf, String> {
     };
 
     let mut metadata = BTreeMap::new();
+    let mut layer_arrays = BTreeMap::new();
     let mut chat_template_raw: Option<String> = None;
     for _ in 0..kv_count {
         let key = cur.read_str(version)?;
         let vtype = cur.read_u32()?;
-        let val = read_kv_value(&mut cur, vtype, version)?;
+        let capture = should_capture_layer_array(&key);
+        let (val, arr) = read_kv_value_ext(&mut cur, vtype, version, capture)?;
+        if let Some(nums) = arr {
+            layer_arrays.insert(key.clone(), nums);
+        }
         if key == "tokenizer.chat_template" {
             chat_template_raw = Some(val);
             continue;
@@ -258,6 +351,7 @@ pub(crate) fn parse_gguf_header(mmap: &[u8]) -> Result<ParsedGguf, String> {
         version,
         data_offset,
         metadata,
+        layer_arrays,
         chat_template_raw,
         tensors,
     })
@@ -273,6 +367,7 @@ pub fn inspect_bytes(
         version,
         data_offset,
         mut metadata,
+        layer_arrays,
         chat_template_raw,
         tensors: all_tensors,
     } = parse_gguf_header(bytes)?;
@@ -315,6 +410,9 @@ pub fn inspect_bytes(
 
     if opts.verify_integrity {
         crate::model_meta::audit_gguf_quant_sensitivity(&tensor_dtypes, &mut anomalies);
+        if let Some(tpl) = chat_template_raw.as_deref() {
+            crate::model_meta::audit_chat_template("tokenizer.chat_template", tpl, &mut anomalies);
+        }
     }
 
     let eff_weight_bytes = if total_weight_bytes > 0 {
@@ -322,8 +420,9 @@ pub fn inspect_bytes(
     } else {
         size_bytes
     };
-    let mut model_summary = crate::model_meta::summarize_gguf_metadata(
+    let mut model_summary = crate::model_meta::summarize_gguf_metadata_with_arrays(
         &metadata,
+        &layer_arrays,
         eff_weight_bytes,
         total_params,
         &tensor_numels,
@@ -411,6 +510,8 @@ pub fn inspect_bytes(
                     || k.ends_with(".block_count")
                     || k.ends_with(".attention.head_count")
                     || k.ends_with(".attention.head_count_kv")
+                    || k.ends_with(".attention.sliding_window")
+                    || k.ends_with(".full_attention_interval")
             })
             .collect();
         metadata = kept;
@@ -533,16 +634,36 @@ pub fn extract_gguf_arch_meta(
     metadata: &BTreeMap<String, String>,
     chat_template_raw: Option<&str>,
 ) -> GgufArchMeta {
+    extract_gguf_arch_meta_with_arrays(metadata, &BTreeMap::new(), chat_template_raw)
+}
+
+pub(crate) fn extract_gguf_arch_meta_with_arrays(
+    metadata: &BTreeMap<String, String>,
+    layer_arrays: &BTreeMap<String, Vec<u64>>,
+    chat_template_raw: Option<&str>,
+) -> GgufArchMeta {
     let arch = metadata.get("general.architecture").cloned();
     let head_count = arch.as_deref().and_then(|a| {
+        let key = format!("{a}.attention.head_count");
         metadata
-            .get(&format!("{a}.attention.head_count"))
+            .get(&key)
             .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| {
+                layer_arrays
+                    .get(&key)
+                    .and_then(|arr| arr.iter().copied().find(|&v| v > 0))
+            })
     });
     let head_count_kv = arch.as_deref().and_then(|a| {
+        let key = format!("{a}.attention.head_count_kv");
         metadata
-            .get(&format!("{a}.attention.head_count_kv"))
+            .get(&key)
             .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| {
+                layer_arrays
+                    .get(&key)
+                    .and_then(|arr| arr.iter().copied().find(|&v| v > 0))
+            })
     });
     let chat_template_sha256 = chat_template_raw.map(crate::model_meta::hash_chat_template);
     let bos_token_id = metadata.get("tokenizer.ggml.bos_token_id").cloned();
@@ -561,8 +682,9 @@ pub fn read_gguf_arch_meta(path: &Path) -> Option<GgufArchMeta> {
     let file = File::open(path).ok()?;
     let mmap = unsafe { Mmap::map(&file) }.ok()?;
     let parsed = parse_gguf_header(&mmap).ok()?;
-    Some(extract_gguf_arch_meta(
+    Some(extract_gguf_arch_meta_with_arrays(
         &parsed.metadata,
+        &parsed.layer_arrays,
         parsed.chat_template_raw.as_deref(),
     ))
 }

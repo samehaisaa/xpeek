@@ -458,3 +458,142 @@ fn resolve_local_git_lfs_blob_and_textconv() {
     assert!(tc.contains("tensor layer.weight shape=[2, 3] dtype=f32 bytes=24"));
     assert!(!tc.contains(" ms"));
 }
+
+#[test]
+fn inspect_local_sharded_safetensors_index_full_parity() {
+    let dir = tempdir().unwrap();
+    let shard1 = dir.path().join("model-00001-of-00002.safetensors");
+    let shard2 = dir.path().join("model-00002-of-00002.safetensors");
+    write_safetensors_f32(
+        &shard1,
+        &[
+            ("model.embed_tokens.weight", vec![4, 4], vec![0.5; 16]),
+            (
+                "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+                vec![8, 4],
+                vec![1.0; 32],
+            ),
+        ],
+    );
+    write_safetensors_f32(
+        &shard2,
+        &[
+            (
+                "model.layers.0.block_sparse_moe.experts.1.w1.weight",
+                vec![8, 4],
+                vec![2.0; 32],
+            ),
+            (
+                "lm_head.weight",
+                vec![4, 4],
+                vec![
+                    0.25, 0.5, 0.75, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0,
+                ],
+            ),
+        ],
+    );
+    let idx = dir.path().join("model.safetensors.index.json");
+    std::fs::write(
+        &idx,
+        serde_json::json!({
+            "metadata": { "total_size": 384 },
+            "weight_map": {
+                "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "model.layers.0.block_sparse_moe.experts.0.w1.weight": "model-00001-of-00002.safetensors",
+                "model.layers.0.block_sparse_moe.experts.1.w1.weight": "model-00002-of-00002.safetensors",
+                "lm_head.weight": "model-00002-of-00002.safetensors"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::json!({
+            "model_type": "mixtral",
+            "num_hidden_layers": 1,
+            "hidden_size": 4,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_local_experts": 2,
+            "num_experts_per_tok": 1,
+            "bos_token_id": 1,
+            "eos_token_id": 2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({
+            "chat_template": "{% for m in messages[::-1] %}{{ m.content }}{% endfor %}"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rep = inspect_path(
+        &idx,
+        &InspectOptions {
+            with_stats: true,
+            verify_integrity: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.format, "safetensors (2 shards)");
+    // Warning exit code 2 due to chat_template_pitfall ([::-1])
+    assert_eq!(rep.exit_code(), 2);
+    assert!(rep
+        .anomalies
+        .iter()
+        .any(|a| a.code == "chat_template_pitfall"));
+
+    if let ArtifactPayload::TensorTree {
+        tensor_count,
+        total_params,
+        dtype_counts,
+        dtype_bytes,
+        tensors,
+        ..
+    } = &rep.payload
+    {
+        assert_eq!(*tensor_count, 4);
+        assert_eq!(*total_params, 16 + 32 + 32 + 16);
+        assert_eq!(dtype_counts.get("f32"), Some(&4));
+        assert_eq!(dtype_bytes.get("f32"), Some(&(96 * 4)));
+        let lm = tensors.iter().find(|t| t.name == "lm_head.weight").unwrap();
+        assert_eq!(lm.shape, vec![4, 4]);
+        assert_eq!(lm.dtype, "f32");
+        assert_eq!(lm.stats.as_ref().unwrap().max, Some(1.0));
+    } else {
+        panic!("expected TensorTree");
+    }
+
+    let ms = rep.model_summary.as_ref().expect("sharded model_summary");
+    // 32 shared + 64 routed * 1/2 = 64 active params
+    assert_eq!(ms.active_params, Some(64));
+    assert!(ms.moe_offload_line.is_some());
+    let ct = ms.chat_template_summary.as_ref().expect("chat template");
+    assert!(ct.contains("bos=1 eos=2"), "{ct}");
+    assert!(ct.contains("warn: 1 pitfall(s)"), "{ct}");
+
+    // Local sharded slice routes directly to shard 2
+    let preview = slice_tensor_or_table(&idx, Some("lm_head.weight"), 3).unwrap();
+    assert!(
+        preview.contains("0.250000, 0.500000, 0.750000"),
+        "{preview}"
+    );
+
+    // Path traversal guard: unsafe shard path must be rejected on slice and fall back safely on inspect
+    let evil_idx = dir.path().join("evil.safetensors.index.json");
+    std::fs::write(
+        &evil_idx,
+        r#"{"weight_map":{"w":"../outside.safetensors"}}"#,
+    )
+    .unwrap();
+    assert!(slice_tensor_or_table(&evil_idx, Some("w"), 2).is_err());
+    let fallback = inspect_path(&evil_idx, &InspectOptions::default()).unwrap();
+    assert_eq!(fallback.format, "safetensors-index");
+}

@@ -364,7 +364,7 @@ fn format_catalog() -> Vec<Value> {
             "extensions": [".safetensors", ".safetensors.index.json"],
             "kind": "tensor_tree",
             "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
-            "notes": "Zero-copy mmap header parser; FP8 (E4M3FN/E5M2), BF16, F16, F32, F64 and integer stats; sibling config.json VRAM/MoE/MLA summaries; exact Gram-matrix LoRA X-Ray; sharded remote slice/stats."
+            "notes": "Zero-copy mmap header parser (single and sharded .index.json); FP8 (E4M3FN/E5M2), BF16, F16, F32, F64 and integer stats; sibling config.json VRAM/MoE/MLA/hybrid-KV summaries and tokenizer_config.json / chat_template.jinja audit; exact Gram-matrix LoRA X-Ray; local and remote sharded slice/stats."
         }),
         json!({
             "id": "pytorch",
@@ -392,7 +392,7 @@ fn format_catalog() -> Vec<Value> {
             "extensions": [".gguf"],
             "kind": "tensor_tree",
             "capabilities": ["inspect", "stats", "slice", "diff", "check", "textconv"],
-            "notes": "GGUF v1/v2/v3 header parser with weights + FP16/Q8_0 KV-cache VRAM, effective BPW, MoE CPU-offload split, chat_template audit/diff, GPU fit; pure-Rust dequantization (q4_0..q8_0, iq4_nl, q2_k..q8_k, iq4_xs) for local stats/slice/diff, remote block slice, and HF <-> GGUF aligned diff with RoPE Q/K unpermutation."
+            "notes": "GGUF v1/v2/v3 header parser with weights + FP16/Q8_0 KV-cache VRAM (including sliding-window and hybrid linear-attention models), effective BPW, MoE CPU-offload split, chat_template audit/diff, GPU fit; pure-Rust dequantization (q4_0..q8_0, iq4_nl, mxfp4, f8_e4m3, q2_k..q8_k, iq4_xs) for local stats/slice/diff, remote block slice, and HF <-> GGUF aligned diff with RoPE Q/K unpermutation."
         }),
         json!({
             "id": "tabular",

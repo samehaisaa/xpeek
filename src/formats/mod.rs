@@ -366,7 +366,7 @@ fn slice_with_format(
         FileFormat::Jsonl => tabular::slice_jsonl(actual_path, selector, head),
         FileFormat::Gguf => gguf::slice_tensor(actual_path, selector, head),
         FileFormat::SafetensorsIndex => {
-            Err("select a concrete .safetensors shard to slice".to_string())
+            safetensors::slice_index_tensor(actual_path, selector, head)
         }
     }
 }

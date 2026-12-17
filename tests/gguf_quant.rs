@@ -9,10 +9,11 @@ use std::thread::{self, JoinHandle};
 use tempfile::tempdir;
 use xpeek::diff::{diff_paths, DiffOptions, DiffSort};
 use xpeek::formats::gguf_dequant::{
-    decode_gguf_values, dequant_block_iq4_nl, dequant_block_iq4_xs, dequant_block_q2_k,
-    dequant_block_q3_k, dequant_block_q4_0, dequant_block_q4_1, dequant_block_q4_k,
-    dequant_block_q5_0, dequant_block_q5_1, dequant_block_q5_k, dequant_block_q6_k,
-    dequant_block_q8_0, dequant_block_q8_k, stats_gguf_tensor, supports_dequant, KVALUES_IQ4NL,
+    decode_gguf_values, dequant_block_iq4_nl, dequant_block_iq4_xs, dequant_block_mxfp4,
+    dequant_block_q2_k, dequant_block_q3_k, dequant_block_q4_0, dequant_block_q4_1,
+    dequant_block_q4_k, dequant_block_q5_0, dequant_block_q5_1, dequant_block_q5_k,
+    dequant_block_q6_k, dequant_block_q8_0, dequant_block_q8_k, e8m0_to_fp32_half,
+    stats_gguf_tensor, supports_dequant, KVALUES_IQ4NL, KVALUES_MXFP4,
 };
 use xpeek::formats::{inspect_path, slice_tensor_or_table_with_opts, InspectOptions};
 use xpeek::ir::ArtifactPayload;
@@ -1117,5 +1118,229 @@ fn gguf_q8_k_iq4_nl_iq4_xs_bit_exact_and_chat_template_diff_plus_sharded_dir_and
             .any(|n| n.contains("special token IDs changed")),
         "notes: {:?}",
         gguf_diff.notes
+    );
+}
+
+#[test]
+fn gguf_mxfp4_and_f8_e4m3_bit_exact_plus_hf_vs_gguf_chat_template_diff() {
+    assert!(supports_dequant("mxfp4"));
+    assert!(supports_dequant("f8_e4m3"));
+
+    // 1. E8M0 scale helper matches llama.cpp ggml_e8m0_to_fp32_half across subnormals & normals.
+    assert_eq!(e8m0_to_fp32_half(0).to_bits(), 0x0020_0000);
+    assert_eq!(e8m0_to_fp32_half(1).to_bits(), 0x0040_0000);
+    assert_eq!(e8m0_to_fp32_half(2), f32::MIN_POSITIVE);
+    assert_eq!(e8m0_to_fp32_half(127), 0.5);
+    assert_eq!(e8m0_to_fp32_half(128), 1.0);
+    assert_eq!(e8m0_to_fp32_half(129), 2.0);
+    assert!(e8m0_to_fp32_half(255).is_finite());
+
+    // 2. MXFP4 17-byte block: e=127 (d=0.5), packed low/high split-half nibbles covering all 16 codes.
+    let mut b_mx = [0u8; 17];
+    b_mx[0] = 127;
+    for j in 0..16 {
+        b_mx[1 + j] = (j as u8) | (((15 - j) as u8) << 4);
+    }
+    let mut out32 = [0.0f32; 32];
+    dequant_block_mxfp4(&b_mx, &mut out32);
+    for j in 0..16 {
+        assert_eq!(out32[j], (KVALUES_MXFP4[j] as f32) * 0.5);
+        assert_eq!(out32[j + 16], (KVALUES_MXFP4[15 - j] as f32) * 0.5);
+    }
+    // Check explicit OCP E2M1 grid values at e=127 (scale = 1.0): 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, ..., -6
+    assert_eq!(out32[1], 0.5);
+    assert_eq!(out32[7], 6.0);
+    assert_eq!(out32[15], -6.0);
+    assert_eq!(out32[16], -6.0);
+
+    // 3. Build a real GGUF v3 file with MXFP4 (id=39), NVFP4 (id=40), and F8_E4M3 (id=43) tensors.
+    let dir = tempdir().unwrap();
+    let gguf_path = dir.path().join("frontier.gguf");
+    let mut g = Vec::new();
+    g.extend_from_slice(b"GGUF");
+    g.extend_from_slice(&3u32.to_le_bytes());
+    g.extend_from_slice(&3u64.to_le_bytes()); // 3 tensors
+    g.extend_from_slice(&6u64.to_le_bytes()); // 6 kv
+    push_gguf_kv_str(&mut g, "general.architecture", "llama");
+    push_gguf_kv_u32(&mut g, "llama.block_count", 2);
+    push_gguf_kv_u32(&mut g, "llama.embedding_length", 32);
+    push_gguf_kv_u32(&mut g, "llama.attention.head_count", 2);
+    push_gguf_kv_u32(&mut g, "tokenizer.ggml.bos_token_id", 128000);
+    push_gguf_kv_u32(&mut g, "tokenizer.ggml.eos_token_id", 128009);
+
+    // Tensor 0: mxfp4 [32] at offset 0 (17 bytes, padded to 32)
+    push_gguf_str(&mut g, "blk.0.ffn_down.weight");
+    g.extend_from_slice(&1u32.to_le_bytes());
+    g.extend_from_slice(&32u64.to_le_bytes());
+    g.extend_from_slice(&39u32.to_le_bytes());
+    g.extend_from_slice(&0u64.to_le_bytes());
+
+    // Tensor 1: nvfp4 [64] at offset 32 (36 bytes, padded to 64)
+    push_gguf_str(&mut g, "blk.0.ffn_up.weight");
+    g.extend_from_slice(&1u32.to_le_bytes());
+    g.extend_from_slice(&64u64.to_le_bytes());
+    g.extend_from_slice(&40u32.to_le_bytes());
+    g.extend_from_slice(&32u64.to_le_bytes());
+
+    // Tensor 2: f8_e4m3 [4] at offset 96 (4 bytes)
+    push_gguf_str(&mut g, "blk.0.attn_norm.weight");
+    g.extend_from_slice(&1u32.to_le_bytes());
+    g.extend_from_slice(&4u64.to_le_bytes());
+    g.extend_from_slice(&43u32.to_le_bytes());
+    g.extend_from_slice(&96u64.to_le_bytes());
+
+    while g.len() % 32 != 0 {
+        g.push(0);
+    }
+    let data_start = g.len();
+    g.resize(data_start + 128, 0);
+    g[data_start..data_start + 17].copy_from_slice(&b_mx);
+    // f8_e4m3: 0x00=0.0, 0x38=1.0, 0x40=2.0, 0xC0=-2.0
+    g[data_start + 96..data_start + 100].copy_from_slice(&[0x00, 0x38, 0x40, 0xC0]);
+    std::fs::write(&gguf_path, &g).unwrap();
+
+    let rep = inspect_path(
+        &gguf_path,
+        &InspectOptions {
+            with_stats: true,
+            verify_integrity: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.exit_code(), 0);
+    if let ArtifactPayload::TensorTree { tensors, .. } = &rep.payload {
+        let t_mx = tensors
+            .iter()
+            .find(|t| t.name == "blk.0.ffn_down.weight")
+            .unwrap();
+        assert_eq!(t_mx.dtype, "mxfp4");
+        assert_eq!(t_mx.nbytes, 17);
+        let st_mx = t_mx.stats.as_ref().expect("mxfp4 stats");
+        assert_eq!(st_mx.min, Some(-6.0));
+        assert_eq!(st_mx.max, Some(6.0));
+
+        let t_nv = tensors
+            .iter()
+            .find(|t| t.name == "blk.0.ffn_up.weight")
+            .unwrap();
+        assert_eq!(t_nv.dtype, "nvfp4");
+        assert_eq!(t_nv.nbytes, 36);
+
+        let t_fp8 = tensors
+            .iter()
+            .find(|t| t.name == "blk.0.attn_norm.weight")
+            .unwrap();
+        assert_eq!(t_fp8.dtype, "f8_e4m3");
+        assert_eq!(t_fp8.nbytes, 4);
+        let st_fp8 = t_fp8.stats.as_ref().expect("f8_e4m3 stats");
+        assert_eq!(st_fp8.min, Some(-2.0));
+        assert_eq!(st_fp8.max, Some(2.0));
+    } else {
+        panic!("expected TensorTree");
+    }
+
+    let sliced_mx =
+        slice_tensor_or_table_with_opts(&gguf_path, Some("blk.0.ffn_down.weight"), 8, true)
+            .unwrap();
+    assert!(sliced_mx.contains("mxfp4"), "{sliced_mx}");
+    assert!(sliced_mx.contains("6.000000"), "{sliced_mx}");
+
+    let sliced_fp8 =
+        slice_tensor_or_table_with_opts(&gguf_path, Some("blk.0.attn_norm.weight"), 4, true)
+            .unwrap();
+    assert!(sliced_fp8.contains("-2.000000"), "{sliced_fp8}");
+
+    // 4. HF SafeTensors (tokenizer_config.json + config.json) vs GGUF chat-template & multi-EOS diff!
+    let hf_dir = dir.path().join("hf_model");
+    std::fs::create_dir_all(&hf_dir).unwrap();
+    let tpl_same = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    let hf_vals: Vec<f32> = out32.to_vec();
+    std::fs::write(
+        hf_dir.join("model.safetensors"),
+        build_safetensors_f32(&[("model.layers.0.mlp.down_proj.weight", vec![32], hf_vals)]),
+    )
+    .unwrap();
+    std::fs::write(
+        hf_dir.join("config.json"),
+        serde_json::json!({
+            "model_type": "llama",
+            "num_hidden_layers": 2,
+            "hidden_size": 32,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "bos_token_id": 128000,
+            "eos_token_id": [128001, 128008, 128009]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        hf_dir.join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": tpl_same }).to_string(),
+    )
+    .unwrap();
+
+    // Build a matching GGUF with identical template and scalar EOS 128009 (contained in HF array).
+    let gguf_match = dir.path().join("match.gguf");
+    let mut gm = Vec::new();
+    gm.extend_from_slice(b"GGUF");
+    gm.extend_from_slice(&3u32.to_le_bytes());
+    gm.extend_from_slice(&1u64.to_le_bytes());
+    gm.extend_from_slice(&7u64.to_le_bytes());
+    push_gguf_kv_str(&mut gm, "general.architecture", "llama");
+    push_gguf_kv_u32(&mut gm, "llama.block_count", 2);
+    push_gguf_kv_u32(&mut gm, "llama.embedding_length", 32);
+    push_gguf_kv_u32(&mut gm, "llama.attention.head_count", 2);
+    push_gguf_kv_str(&mut gm, "tokenizer.chat_template", tpl_same);
+    push_gguf_kv_u32(&mut gm, "tokenizer.ggml.bos_token_id", 128000);
+    push_gguf_kv_u32(&mut gm, "tokenizer.ggml.eos_token_id", 128009);
+    push_gguf_str(&mut gm, "blk.0.ffn_down.weight");
+    gm.extend_from_slice(&1u32.to_le_bytes());
+    gm.extend_from_slice(&32u64.to_le_bytes());
+    gm.extend_from_slice(&39u32.to_le_bytes());
+    gm.extend_from_slice(&0u64.to_le_bytes());
+    while gm.len() % 32 != 0 {
+        gm.push(0);
+    }
+    gm.extend_from_slice(&b_mx);
+    std::fs::write(&gguf_match, &gm).unwrap();
+
+    let diff_same = diff_paths(&hf_dir, &gguf_match, &DiffOptions::default()).unwrap();
+    assert!(
+        diff_same
+            .notes
+            .iter()
+            .any(|n| n.contains("chat_template identical")),
+        "notes: {:?}",
+        diff_same.notes
+    );
+    assert!(
+        !diff_same
+            .notes
+            .iter()
+            .any(|n| n.contains("special token IDs changed")),
+        "multi-EOS match should not false-alarm: {:?}",
+        diff_same.notes
+    );
+    // MXFP4 values match F32 reference bit-for-bit!
+    let entry = &diff_same.entries[0];
+    assert_eq!(entry.max_abs, Some(0.0));
+    assert!(entry.cosine_sim.unwrap() > 0.999999);
+
+    // Override HF template via sibling `chat_template.jinja` -> must now flag template changed!
+    std::fs::write(
+        hf_dir.join("chat_template.jinja"),
+        "{% for m in messages %}<think>{{ m.content }}</think>{% endfor %}",
+    )
+    .unwrap();
+    let diff_changed = diff_paths(&hf_dir, &gguf_match, &DiffOptions::default()).unwrap();
+    assert!(
+        diff_changed
+            .notes
+            .iter()
+            .any(|n| n.contains("chat_template changed")),
+        "notes: {:?}",
+        diff_changed.notes
     );
 }

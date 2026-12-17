@@ -2,7 +2,7 @@ use crate::formats::columnar::{
     inspect_parquet_footer_bytes, slice_parquet_reader, stats_parquet_reader,
 };
 use crate::formats::gguf::{
-    extract_gguf_arch_meta, inspect_bytes as inspect_gguf_bytes,
+    extract_gguf_arch_meta_with_arrays, inspect_bytes as inspect_gguf_bytes,
     load_for_diff_bytes as load_gguf_diff_bytes, parse_gguf_header, GgufArchMeta,
 };
 use crate::formats::gguf_dequant::{decode_gguf_values, supports_dequant as supports_gguf_dequant};
@@ -751,21 +751,46 @@ fn try_fetch_sibling_json(client: &RemoteClient, base_url: &str, filename: &str)
     String::from_utf8(bytes).ok()
 }
 
+fn try_fetch_remote_hf_chat_template(
+    client: &RemoteClient,
+    url: &str,
+    config_json: Option<&str>,
+) -> Option<crate::model_meta::ChatTemplateInfo> {
+    if client.remaining_budget().unwrap_or(0) < 256 * 1024 {
+        return None;
+    }
+    let tok_cfg = try_fetch_sibling_json(client, url, "tokenizer_config.json");
+    let has_inline_tpl = tok_cfg
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("chat_template").cloned())
+        .map(|v| !v.is_null())
+        .unwrap_or(false);
+    let jinja = if has_inline_tpl {
+        None
+    } else {
+        try_fetch_sibling_json(client, url, "chat_template.jinja")
+    };
+    crate::model_meta::parse_hf_chat_template(tok_cfg.as_deref(), jinja.as_deref(), config_json)
+}
+
 fn enrich_remote_model_and_lora(
     client: &RemoteClient,
     url: &str,
     rep: &mut InspectReport,
-    weights_bytes: u64,
     total_params: u64,
     tensor_numels: &[(String, u64)],
     tensor_shapes: &[(String, Vec<u64>)],
+    verify_integrity: bool,
 ) {
-    // Only probe sibling config.json / adapter_config.json on Hugging Face URLs
+    // Only probe sibling config.json / tokenizer_config.json / adapter_config.json on Hugging Face URLs
     // (avoids extra requests or invalid signatures on pre-signed S3/GCS/HTTP URLs).
     let is_hf = matches!(client.auth, RemoteAuth::BearerHf) || url.starts_with(&client.hf_base);
     if !is_hf {
         return;
     }
+    let weights_bytes = rep.size_bytes;
+    let mut fetched_cfg: Option<String> = None;
     if rep.model_summary.is_none() {
         if let Some(cfg) = try_fetch_sibling_json(client, url, "config.json") {
             rep.model_summary = crate::model_meta::analyze_model_config(
@@ -774,6 +799,22 @@ fn enrich_remote_model_and_lora(
                 total_params,
                 tensor_numels,
             );
+            fetched_cfg = Some(cfg);
+        }
+    }
+    if let Some(ref mut ms) = rep.model_summary {
+        if ms.chat_template_summary.is_none() {
+            if let Some(info) =
+                try_fetch_remote_hf_chat_template(client, url, fetched_cfg.as_deref())
+            {
+                if verify_integrity {
+                    if let Some(ref tpl) = info.raw_template {
+                        let target = info.source.as_deref().unwrap_or("tokenizer_config.json");
+                        crate::model_meta::audit_chat_template(target, tpl, &mut rep.anomalies);
+                    }
+                }
+                ms.chat_template_summary = crate::model_meta::summarize_chat_template_info(&info);
+            }
         }
     }
     let looks_like_lora = rep.lora_summary.is_some()
@@ -826,10 +867,10 @@ fn inspect_remote_safetensors(
         client,
         url,
         &mut rep,
-        total_size,
         total_params,
         &tensor_numels,
         &tensor_shapes,
+        opts.verify_integrity,
     );
     attach_remote_meta(&mut rep, client.fetched(), total_size, client.req_count());
     Ok(rep)
@@ -1307,10 +1348,10 @@ fn inspect_remote_safetensors_index(
         client,
         url,
         &mut rep,
-        total_model_bytes,
         total_params,
         &tensor_numels,
         &tensor_shapes,
+        opts.verify_integrity,
     );
     attach_remote_meta(
         &mut rep,
@@ -2861,9 +2902,33 @@ pub fn load_remote_named_tensors_opts(
         }
     };
 
+    let is_hf_url = matches!(client.auth, RemoteAuth::BearerHf) || url.starts_with(&client.hf_base);
     let mut gguf_meta: Option<GgufArchMeta> = None;
     let mut fetched_values = false;
     let mut extra_note: Option<String> = None;
+
+    if is_hf_url && matches!(kind, RemoteKind::Safetensors | RemoteKind::SafetensorsIndex) {
+        let cfg = try_fetch_sibling_json(&client, &url, "config.json");
+        if let Some(info) = try_fetch_remote_hf_chat_template(&client, &url, cfg.as_deref()) {
+            let meta = GgufArchMeta {
+                arch: None,
+                head_count: None,
+                head_count_kv: None,
+                chat_template_sha256: info
+                    .raw_template
+                    .as_deref()
+                    .map(crate::model_meta::hash_chat_template),
+                bos_token_id: info.bos_token_id,
+                eos_token_id: info.eos_token_id,
+            };
+            if meta.chat_template_sha256.is_some()
+                || meta.bos_token_id.is_some()
+                || meta.eos_token_id.is_some()
+            {
+                gguf_meta = Some(meta);
+            }
+        }
+    }
 
     let (fmt, tensors) = match kind {
         RemoteKind::Safetensors => {
@@ -3176,8 +3241,9 @@ pub fn load_remote_named_tensors_opts(
         RemoteKind::Gguf => {
             let (buf, total_size) = fetch_gguf_header_prefix(&client, &url)?;
             let parsed = parse_gguf_header(&buf)?;
-            gguf_meta = Some(extract_gguf_arch_meta(
+            gguf_meta = Some(extract_gguf_arch_meta_with_arrays(
                 &parsed.metadata,
+                &parsed.layer_arrays,
                 parsed.chat_template_raw.as_deref(),
             ));
             let matched: Vec<_> = parsed

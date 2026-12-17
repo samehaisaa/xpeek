@@ -487,3 +487,194 @@ fn lora_anomalies_and_local_safetensors_end_to_end() {
     assert_eq!(inferred.target_modules, vec!["q_proj".to_string()]);
     assert!(Path::new(&adapter_path).exists());
 }
+
+#[test]
+fn hybrid_sliding_window_and_deltanet_kv_math_hf_and_gguf() {
+    // 1. Gemma 3 27B: 62 layers, 5:1 sliding window (10 full + 52 swa 1024), head_dim=128, kv_heads=16
+    let gemma3_cfg = serde_json::json!({
+        "model_type": "gemma3_text",
+        "num_hidden_layers": 62,
+        "hidden_size": 5376,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 16,
+        "head_dim": 128,
+        "sliding_window": 1024,
+        "sliding_window_pattern": 6,
+        "max_position_embeddings": 131072
+    })
+    .to_string();
+    let g3 =
+        analyze_model_config(&gemma3_cfg, 54 * 1024 * 1024 * 1024u64, 27_000_000_000, &[]).unwrap();
+    assert_eq!(g3.attention, "GQA 2:1 (10 full + 52 swa 1024)");
+    // 10 full layers * 16 kv_heads * 2 * 128 * 2 = 81920 bytes/tok
+    assert_eq!(g3.kv_bytes_per_tok_fp16, Some(81_920));
+    // @32K: 10 full * 8192 * 32768 (2.50 GB) + 52 swa * 8192 * 1024 (416 MB) = 2.91 GB (vs naive 15.50 GB!)
+    assert!(
+        g3.vram_line.contains("+2.91 GB @32K"),
+        "expected hybrid SWA @32K KV, got: {}",
+        g3.vram_line
+    );
+
+    // 2. Qwen2.5 guard: `use_sliding_window: false` must NOT trigger SWA capping!
+    let qwen25_cfg = serde_json::json!({
+        "model_type": "qwen2",
+        "num_hidden_layers": 80,
+        "hidden_size": 8192,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "sliding_window": 131072,
+        "use_sliding_window": false,
+        "max_window_layers": 70,
+        "max_position_embeddings": 131072
+    })
+    .to_string();
+    let q25 = analyze_model_config(
+        &qwen25_cfg,
+        145 * 1024 * 1024 * 1024u64,
+        72_000_000_000,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(q25.attention, "GQA 8:1");
+    assert_eq!(q25.kv_bytes_per_tok_fp16, Some(80 * 8 * 2 * 128 * 2));
+
+    // 3. Qwen3.5 hybrid (Gated DeltaNet + Full Attention via explicit `layer_types`)
+    let mut layer_types = Vec::new();
+    for i in 0..48 {
+        if (i + 1) % 4 == 0 {
+            layer_types.push("full_attention");
+        } else {
+            layer_types.push("linear_attention");
+        }
+    }
+    let qwen35_cfg = serde_json::json!({
+        "model_type": "qwen3_5_text",
+        "num_hidden_layers": 48,
+        "hidden_size": 4096,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "layer_types": layer_types,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "max_position_embeddings": 262144
+    })
+    .to_string();
+    let q35 =
+        analyze_model_config(&qwen35_cfg, 54 * 1024 * 1024 * 1024u64, 27_000_000_000, &[]).unwrap();
+    assert_eq!(q35.attention, "GQA 4:1 (12 full + 36 linear)");
+    // 12 full layers * 4 kv_heads * 2 * 256 * 2 = 49152 bytes/tok
+    assert_eq!(q35.kv_bytes_per_tok_fp16, Some(49_152));
+    // @8K: 384 MB full KV + 75.38 MB fixed DeltaNet state = 459.38 MB
+    assert!(
+        q35.vram_line.contains("+459.38 MB @8K"),
+        "expected DeltaNet + 12-layer KV @8K, got: {}",
+        q35.vram_line
+    );
+
+    // 4. End-to-end GGUF v3 binary header with array `attention.head_count_kv` ([0,0,0,4,...]) + SSM keys
+    let dir = tempdir().unwrap();
+    let gguf_hybrid = dir.path().join("qwen35_hybrid.gguf");
+    let push_s = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+    buf.extend_from_slice(&11u64.to_le_bytes()); // 11 kv
+                                                 // general.architecture = "qwen35"
+    push_s(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_s(&mut buf, "qwen35");
+    for (k, v) in [
+        ("qwen35.block_count", 48u32),
+        ("qwen35.embedding_length", 4096),
+        ("qwen35.context_length", 262144),
+        ("qwen35.attention.head_count", 16),
+        ("qwen35.attention.key_length", 256),
+        ("qwen35.attention.value_length", 256),
+        ("qwen35.ssm.state_size", 128),
+        ("qwen35.ssm.inner_size", 4096),
+        ("qwen35.ssm.group_count", 16),
+    ] {
+        push_s(&mut buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    // Array KV: qwen35.attention.head_count_kv = [0,0,0,4, ...] (48 u32 items)
+    push_s(&mut buf, "qwen35.attention.head_count_kv");
+    buf.extend_from_slice(&9u32.to_le_bytes()); // array
+    buf.extend_from_slice(&4u32.to_le_bytes()); // u32 elements
+    buf.extend_from_slice(&48u64.to_le_bytes());
+    for i in 0..48u32 {
+        let kvh = if (i + 1) % 4 == 0 { 4u32 } else { 0u32 };
+        buf.extend_from_slice(&kvh.to_le_bytes());
+    }
+    // Single dummy tensor
+    push_s(&mut buf, "blk.0.attn_norm.weight");
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&16u64.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // f32
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    while buf.len() % 32 != 0 {
+        buf.push(0);
+    }
+    buf.resize(buf.len() + 64, 0);
+    std::fs::write(&gguf_hybrid, &buf).unwrap();
+
+    let rep = inspect_path(&gguf_hybrid, &InspectOptions::default()).unwrap();
+    let ms = rep.model_summary.as_ref().expect("hybrid gguf summary");
+    assert_eq!(ms.attention, "GQA 4:1 (12 full + 36 linear)");
+    assert_eq!(ms.kv_bytes_per_tok_fp16, Some(49_152));
+    assert!(
+        ms.vram_line.contains("+459.38 MB @8K"),
+        "GGUF hybrid KV must match HF: {}",
+        ms.vram_line
+    );
+
+    // 5. Alternating 1:1 SWA architectures (gpt-oss / gemma2) without explicit pattern key
+    let gpt_oss_cfg = serde_json::json!({
+        "model_type": "gpt_oss",
+        "num_hidden_layers": 24,
+        "hidden_size": 2880,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 64,
+        "sliding_window": 128,
+        "max_position_embeddings": 131072
+    })
+    .to_string();
+    let oss = analyze_model_config(
+        &gpt_oss_cfg,
+        12 * 1024 * 1024 * 1024u64,
+        20_910_000_000,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(oss.attention, "GQA 8:1 (12 full + 12 swa 128)");
+    assert!(
+        oss.vram_line.contains("+99.00 MB @4K") && oss.vram_line.contains("+771.00 MB @32K"),
+        "gpt-oss alternating SWA KV: {}",
+        oss.vram_line
+    );
+
+    // 6. Chat template linter: zero false positives on clean templates, flags [::-1] & unclosed blocks.
+    let clean = "{#- comment {% if unclosed %} -#}{% for m in messages %}{% if m.role == 'user' %}{{ m.content }}{% endif %}{% endfor %}";
+    assert!(xpeek::model_meta::lint_chat_template(clean).is_empty());
+
+    let broken = "{% for m in messages[::-1] %}{% if m.content %}{{ m.content }}{% endfor %}";
+    let issues = xpeek::model_meta::lint_chat_template(broken);
+    assert!(
+        issues.iter().any(|s| s.contains("[::-1]")),
+        "issues: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|s| s.contains("unclosed {% if %}")),
+        "issues: {issues:?}"
+    );
+}

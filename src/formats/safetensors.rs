@@ -6,9 +6,9 @@ use crate::stats::{
 use globset::Glob;
 use memmap2::Mmap;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub(crate) struct RawTensorMeta {
     pub(crate) name: String,
@@ -147,6 +147,7 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
     };
 
     let mut total_params = 0u64;
+    let mut routed_expert_bytes = 0u64;
     let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut all_tensor_numels: Vec<(String, u64)> = Vec::with_capacity(raw_tensors.len());
@@ -163,6 +164,9 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
             .fold(1u64, |acc, d| acc.saturating_mul(d));
         let t_bytes = t.end.saturating_sub(t.start) as u64;
         total_params = total_params.saturating_add(numel);
+        if crate::model_meta::is_routed_expert_tensor(&t.name) {
+            routed_expert_bytes = routed_expert_bytes.saturating_add(t_bytes);
+        }
         all_tensor_numels.push((t.name.clone(), numel));
         all_tensor_shapes.push((t.name.clone(), t.shape.clone()));
         if crate::model_meta::parse_lora_tensor_name(&t.name).is_some() {
@@ -243,9 +247,26 @@ pub fn inspect(path: &Path, opts: &InspectOptions) -> Result<InspectReport, Stri
         });
     }
 
-    let model_summary = crate::model_meta::load_sibling_config(path).and_then(|cfg| {
+    let mut model_summary = crate::model_meta::load_sibling_config(path).and_then(|cfg| {
         crate::model_meta::analyze_model_config(&cfg, size_bytes, total_params, &all_tensor_numels)
     });
+    if let Some(ref mut ms) = model_summary {
+        crate::model_meta::attach_moe_offload_line(ms, routed_expert_bytes, false);
+    }
+    if let Some(tpl_info) = crate::model_meta::load_sibling_chat_template(path) {
+        if opts.verify_integrity {
+            if let Some(ref tpl) = tpl_info.raw_template {
+                let target = tpl_info
+                    .source
+                    .as_deref()
+                    .unwrap_or("tokenizer_config.json");
+                crate::model_meta::audit_chat_template(target, tpl, &mut anomalies);
+            }
+        }
+        if let Some(ref mut ms) = model_summary {
+            ms.chat_template_summary = crate::model_meta::summarize_chat_template_info(&tpl_info);
+        }
+    }
 
     let adapter_cfg_str = crate::model_meta::load_sibling_adapter_config(path);
     let lora_layers = if (opts.with_stats || opts.verify_integrity) && !raw_by_name.is_empty() {
@@ -541,22 +562,414 @@ pub fn inspect_index_str(
     })
 }
 
+fn safe_sibling_shard(base_dir: &Path, shard_name: &str) -> Option<PathBuf> {
+    if shard_name.is_empty() || shard_name.contains('\\') {
+        return None;
+    }
+    let rel = Path::new(shard_name);
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            _ => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+    Some(base_dir.join(rel))
+}
+
+struct LocalShardTensor {
+    name: String,
+    dtype: String,
+    shape: Vec<u64>,
+    start: usize,
+    end: usize,
+    data_offset: usize,
+    bounds_ok: bool,
+    shard_path: PathBuf,
+}
+
 pub fn inspect_index(path: &Path, opts: &InspectOptions) -> Result<InspectReport, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    let mut rep = inspect_index_str(&raw, &path.display().to_string(), opts)?;
-    if let Some(cfg) = crate::model_meta::load_sibling_config(path) {
-        let total_size = if let ArtifactPayload::TensorTree { metadata, .. } = &rep.payload {
-            metadata
-                .get("total_size")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(rep.size_bytes)
-        } else {
-            rep.size_bytes
-        };
-        rep.model_summary = crate::model_meta::analyze_model_config(&cfg, total_size, 0, &[]);
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid index JSON: {e}"))?;
+    let weight_map = val
+        .get("weight_map")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| "missing weight_map in safetensors index".to_string())?;
+
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut unique_shards: BTreeSet<String> = BTreeSet::new();
+    for shard in weight_map.values().filter_map(|v| v.as_str()) {
+        unique_shards.insert(shard.to_string());
     }
-    Ok(rep)
+
+    let mut shard_paths: Vec<(String, PathBuf)> = Vec::with_capacity(unique_shards.len());
+    let mut all_shards_present = !unique_shards.is_empty();
+    for shard_name in &unique_shards {
+        let Some(candidate) = safe_sibling_shard(base_dir, shard_name) else {
+            all_shards_present = false;
+            break;
+        };
+        if !candidate.is_file() {
+            all_shards_present = false;
+            break;
+        }
+        let (actual, lfs_info) = crate::formats::resolve_maybe_lfs(&candidate);
+        if matches!(lfs_info, Some((_, _, false))) {
+            all_shards_present = false;
+            break;
+        }
+        shard_paths.push((shard_name.clone(), actual));
+    }
+
+    if !all_shards_present {
+        let mut rep = inspect_index_str(&raw, &path.display().to_string(), opts)?;
+        if let Some(cfg) = crate::model_meta::load_sibling_config(path) {
+            let total_size = if let ArtifactPayload::TensorTree { metadata, .. } = &rep.payload {
+                metadata
+                    .get("total_size")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(rep.size_bytes)
+            } else {
+                rep.size_bytes
+            };
+            rep.model_summary = crate::model_meta::analyze_model_config(&cfg, total_size, 0, &[]);
+        }
+        if let Some(tpl_info) = crate::model_meta::load_sibling_chat_template(path) {
+            if opts.verify_integrity {
+                if let Some(ref tpl) = tpl_info.raw_template {
+                    let target = tpl_info
+                        .source
+                        .as_deref()
+                        .unwrap_or("tokenizer_config.json");
+                    crate::model_meta::audit_chat_template(target, tpl, &mut rep.anomalies);
+                }
+            }
+            if let Some(ref mut ms) = rep.model_summary {
+                ms.chat_template_summary =
+                    crate::model_meta::summarize_chat_template_info(&tpl_info);
+            }
+        }
+        return Ok(rep);
+    }
+
+    let mut combined_meta: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(meta) = val.get("metadata").and_then(|x| x.as_object()) {
+        for (k, v) in meta {
+            combined_meta.insert(k.clone(), v.to_string().trim_matches('"').to_string());
+        }
+    }
+
+    let mut total_model_bytes = 0u64;
+    let mut all_tensors: Vec<LocalShardTensor> = Vec::with_capacity(weight_map.len());
+    let mut anomalies: Vec<Anomaly> = Vec::new();
+
+    for (shard_name, shard_path) in &shard_paths {
+        let file = File::open(shard_path)
+            .map_err(|e| format!("failed to open shard '{}': {e}", shard_path.display()))?;
+        let shard_len = file
+            .metadata()
+            .map_err(|e| format!("failed to stat shard '{}': {e}", shard_path.display()))?
+            .len();
+        if shard_len < 8 {
+            return Err(format!(
+                "invalid safetensors shard '{}': smaller than 8-byte header length",
+                shard_path.display()
+            ));
+        }
+        let mmap = unsafe { Mmap::map(&file) }
+            .map_err(|e| format!("mmap failed for '{}': {e}", shard_path.display()))?;
+        let ParsedHeader {
+            data_offset,
+            metadata,
+            tensors,
+        } = parse_header(&mmap)?;
+        total_model_bytes = total_model_bytes.saturating_add(shard_len);
+        for (k, v) in metadata {
+            combined_meta.entry(k).or_insert(v);
+        }
+        for t in tensors {
+            let mapped = weight_map.get(&t.name).and_then(|v| v.as_str());
+            if mapped != Some(shard_name.as_str()) {
+                continue;
+            }
+            let numel = t
+                .shape
+                .iter()
+                .copied()
+                .fold(1u64, |acc, d| acc.saturating_mul(d));
+            let nbytes = t.end.saturating_sub(t.start) as u64;
+            let bounds_ok = t.start <= t.end
+                && data_offset
+                    .checked_add(t.end)
+                    .map(|end| end <= mmap.len())
+                    .unwrap_or(false);
+            if opts.verify_integrity {
+                if !bounds_ok {
+                    anomalies.push(Anomaly {
+                        severity: Severity::Error,
+                        code: "bad_offsets".to_string(),
+                        target: t.name.clone(),
+                        message: format!(
+                            "data_offsets [{}, {}] out of bounds for {}-byte shard {}",
+                            t.start,
+                            t.end,
+                            mmap.len(),
+                            shard_name
+                        ),
+                    });
+                } else if let Some(elem_size) = dtype_byte_size(&t.dtype) {
+                    let expected = numel.saturating_mul(elem_size as u64);
+                    if nbytes != expected {
+                        anomalies.push(Anomaly {
+                            severity: Severity::Error,
+                            code: "size_mismatch".to_string(),
+                            target: t.name.clone(),
+                            message: format!(
+                                "expected {expected} bytes for shape/dtype, got {nbytes}"
+                            ),
+                        });
+                    }
+                }
+            }
+            all_tensors.push(LocalShardTensor {
+                name: t.name,
+                dtype: t.dtype,
+                shape: t.shape,
+                start: t.start,
+                end: t.end,
+                data_offset,
+                bounds_ok,
+                shard_path: shard_path.clone(),
+            });
+        }
+    }
+
+    combined_meta.insert("shards".to_string(), shard_paths.len().to_string());
+    all_tensors.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let matcher = match &opts.filter {
+        Some(pat) => Some(
+            Glob::new(pat)
+                .map_err(|e| format!("invalid filter glob '{pat}': {e}"))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+
+    let mut total_params = 0u64;
+    let mut routed_expert_bytes = 0u64;
+    let mut dtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut all_tensor_numels: Vec<(String, u64)> = Vec::with_capacity(all_tensors.len());
+    let mut all_tensor_shapes: Vec<(String, Vec<u64>)> = Vec::with_capacity(all_tensors.len());
+    let mut matched_indices: Vec<(usize, u64)> = Vec::new();
+
+    for (idx, t) in all_tensors.iter().enumerate() {
+        let numel = t
+            .shape
+            .iter()
+            .copied()
+            .fold(1u64, |acc, d| acc.saturating_mul(d));
+        let t_bytes = t.end.saturating_sub(t.start) as u64;
+        total_params = total_params.saturating_add(numel);
+        if crate::model_meta::is_routed_expert_tensor(&t.name) {
+            routed_expert_bytes = routed_expert_bytes.saturating_add(t_bytes);
+        }
+        all_tensor_numels.push((t.name.clone(), numel));
+        all_tensor_shapes.push((t.name.clone(), t.shape.clone()));
+        *dtype_counts.entry(t.dtype.clone()).or_insert(0) += 1;
+        *dtype_bytes.entry(t.dtype.clone()).or_insert(0) += t_bytes;
+        if let Some(m) = &matcher {
+            if !m.is_match(&t.name) {
+                continue;
+            }
+        }
+        matched_indices.push((idx, numel));
+    }
+
+    let total_matched = matched_indices.len();
+    let show_count = if opts.limit == 0 {
+        total_matched
+    } else {
+        total_matched.min(opts.limit)
+    };
+    let truncated = total_matched.saturating_sub(show_count);
+    let selected = &matched_indices[..show_count];
+
+    let mut computed_stats: Vec<Option<crate::ir::NumericStats>> = vec![None; show_count];
+    if opts.with_stats && show_count > 0 {
+        let mut by_shard: BTreeMap<PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
+        for (out_idx, &(tensor_idx, _)) in selected.iter().enumerate() {
+            if all_tensors[tensor_idx].bounds_ok {
+                by_shard
+                    .entry(all_tensors[tensor_idx].shard_path.clone())
+                    .or_default()
+                    .push((out_idx, tensor_idx));
+            }
+        }
+        for (shard_path, items) in by_shard {
+            if let Ok(file) = File::open(&shard_path) {
+                if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+                    for (out_idx, tensor_idx) in items {
+                        let t = &all_tensors[tensor_idx];
+                        let s_start = t.data_offset + t.start;
+                        let s_end = t.data_offset + t.end;
+                        if s_end <= mmap.len() {
+                            let st = stats_from_raw_bytes(
+                                &mmap[s_start..s_end],
+                                &t.dtype,
+                                false,
+                                opts.max_elements,
+                            );
+                            if let Some(ref ns) = st {
+                                detect_numeric_anomalies(&t.name, ns, &mut anomalies);
+                            }
+                            computed_stats[out_idx] = st;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tensors = Vec::with_capacity(show_count);
+    for (out_idx, &(tensor_idx, numel)) in selected.iter().enumerate() {
+        let t = &all_tensors[tensor_idx];
+        let nbytes = t.end.saturating_sub(t.start) as u64;
+        tensors.push(TensorInfo {
+            name: t.name.clone(),
+            shape: t.shape.clone(),
+            dtype: t.dtype.clone(),
+            nbytes,
+            numel,
+            compression: None,
+            stats: computed_stats[out_idx].take(),
+        });
+    }
+
+    let mut model_summary = crate::model_meta::load_sibling_config(path).and_then(|cfg| {
+        crate::model_meta::analyze_model_config(
+            &cfg,
+            total_model_bytes,
+            total_params,
+            &all_tensor_numels,
+        )
+    });
+    if let Some(ref mut ms) = model_summary {
+        crate::model_meta::attach_moe_offload_line(ms, routed_expert_bytes, false);
+    }
+    if let Some(tpl_info) = crate::model_meta::load_sibling_chat_template(path) {
+        if opts.verify_integrity {
+            if let Some(ref tpl) = tpl_info.raw_template {
+                let target = tpl_info
+                    .source
+                    .as_deref()
+                    .unwrap_or("tokenizer_config.json");
+                crate::model_meta::audit_chat_template(target, tpl, &mut anomalies);
+            }
+        }
+        if let Some(ref mut ms) = model_summary {
+            ms.chat_template_summary = crate::model_meta::summarize_chat_template_info(&tpl_info);
+        }
+    }
+
+    let adapter_cfg_str = crate::model_meta::load_sibling_adapter_config(path);
+    let lora_summary = crate::model_meta::build_lora_summary(
+        adapter_cfg_str.as_deref(),
+        &all_tensor_shapes,
+        Vec::new(),
+        &mut anomalies,
+    );
+
+    let first_name = tensors
+        .first()
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "<tensor>".to_string());
+    let hints = vec![
+        format!("xpeek {} --group", path.display()),
+        format!("xpeek slice {} \"{}\"", path.display(), first_name),
+    ];
+
+    Ok(InspectReport {
+        path: path.display().to_string(),
+        format: format!("safetensors ({} shards)", shard_paths.len()),
+        size_bytes: total_model_bytes,
+        elapsed_ms: 0.0,
+        security: None,
+        model_summary,
+        lora_summary,
+        payload: ArtifactPayload::TensorTree {
+            tensor_count: total_matched,
+            total_params,
+            dtype_counts,
+            dtype_bytes,
+            metadata: combined_meta,
+            tensors,
+            truncated,
+        },
+        anomalies,
+        next_hints: hints,
+    })
+}
+
+pub fn slice_index_tensor(
+    index_path: &Path,
+    selector: Option<&str>,
+    head: usize,
+) -> Result<String, String> {
+    let raw = std::fs::read_to_string(index_path)
+        .map_err(|e| format!("failed to read '{}': {e}", index_path.display()))?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid index JSON: {e}"))?;
+    let weight_map = val
+        .get("weight_map")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| "missing weight_map in safetensors index".to_string())?;
+    let base_dir = index_path.parent().unwrap_or_else(|| Path::new("."));
+
+    let (tensor_name, shard_name) = match selector {
+        Some(sel) => {
+            let shard = weight_map
+                .get(sel)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("tensor '{sel}' not found in '{}'", index_path.display()))?;
+            (sel.to_string(), shard.to_string())
+        }
+        None => {
+            let mut entries: Vec<(&String, &str)> = weight_map
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k, s)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let (name, shard) = entries
+                .first()
+                .ok_or_else(|| "no tensors in safetensors index".to_string())?;
+            ((*name).clone(), (*shard).to_string())
+        }
+    };
+    let shard_path = safe_sibling_shard(base_dir, &shard_name)
+        .ok_or_else(|| format!("unsafe shard path '{shard_name}' in index"))?;
+    let (actual, lfs_info) = crate::formats::resolve_maybe_lfs(&shard_path);
+    if matches!(lfs_info, Some((_, _, false))) {
+        return Err(format!(
+            "shard '{}' is an unfetched Git LFS pointer; run `git lfs pull` first",
+            shard_path.display()
+        ));
+    }
+    if !actual.is_file() {
+        return Err(format!(
+            "missing shard '{}' referenced by '{}'",
+            shard_path.display(),
+            index_path.display()
+        ));
+    }
+    slice_tensor(&actual, Some(&tensor_name), head)
 }
 
 pub fn slice_tensor(path: &Path, selector: Option<&str>, head: usize) -> Result<String, String> {
@@ -753,7 +1166,8 @@ pub fn load_index_for_diff(
     let shard_count = shard_list.len();
     let mut out = Vec::new();
     for (shard_name, wanted_names) in shard_list {
-        let shard_path = base_dir.join(&shard_name);
+        let shard_path = safe_sibling_shard(base_dir, &shard_name)
+            .ok_or_else(|| format!("unsafe shard path '{shard_name}' in index"))?;
         if !shard_path.exists() {
             return Err(format!(
                 "missing shard '{}' referenced by '{}'",
