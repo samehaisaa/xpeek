@@ -51,7 +51,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "xpeek_stats",
-            "description": "Compute streaming numeric statistics, quantiles, GGUF dequantized stats, LoRA Gram-matrix effective rank, and NaN/Inf/zero/dead-adapter anomalies on local or remote ML/data files.",
+            "description": "Compute numeric distributions (min, max, mean, std, quantiles, sparklines), dequantized GGUF tensor stats and LoRA Gram-matrix update norms/effective rank on local or remote ML and data files. Use xpeek_check instead for security audits or pass/fail integrity validation.",
             "annotations": ro,
             "inputSchema": {
                 "type": "object",
@@ -108,7 +108,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "xpeek_check",
-            "description": "Run integrity checks, non-executing PyTorch pickle security audit (including nested _load_from_bytes), ONNX external sidecar validation, GGUF bounds/dequant checks, LoRA dead/collapsed rank checks, and numeric anomaly checks on a file or directory.",
+            "description": "Verify file integrity and run non-executing security and health gates (PyTorch pickle opcode and nested _load_from_bytes RCE audit, ONNX external sidecars, GGUF/SafeTensors bounds, NaN/Inf/dead-LoRA flags), returning pass/warn/fail exit status on a file, directory or remote URI. Use xpeek_stats instead for full numeric distributions and quantiles.",
             "annotations": ro,
             "inputSchema": {
                 "type": "object",
